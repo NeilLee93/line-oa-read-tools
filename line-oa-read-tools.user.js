@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         LINE OA 已讀工具
 // @namespace    neil.line-oa-read-tools
-// @version      0.3.1
-// @description  LINE 官方帳號網頁聊天：進聊天室不送出已讀；群組訊息下方標示誰讀到這裡；聊天室列表標示「點開未回」。
+// @version      0.4.0
+// @description  LINE 官方帳號網頁聊天：進聊天室不送出已讀；群組訊息下方標示誰讀到這裡；聊天室列表標示「點開未回」（道謝／收到類改灰標，可手動解除）。
 // @match        https://chat.line.biz/*
 // @run-at       document-start
 // @sandbox      raw
@@ -192,7 +192,9 @@
       mark.onclick = markCurrentRead;
       const info = el("span", "font-size:12px;color:#888;white-space:nowrap");
       info.className = "lra-info";
-      bar.append(toggle, check, mark, info);
+      const dismiss = el("button", btnCss + "#e53935;background:#fff;color:#e53935", "解除紅標");
+      dismiss.onclick = dismissCurrent;
+      bar.append(toggle, check, mark, dismiss, info);
       host.appendChild(bar);
     }
     paintToggle();
@@ -254,10 +256,55 @@
     }
   }
 
+  // ---------- 判斷「可能不用回」 ----------
+  // 整則訊息只由下列詞組成，且至少含一個 ACK_CORE 才算；單獨的「好」「OK」「可以」不算。
+  const ACK_CORE = "謝謝|感謝|感恩|多謝|感溫|收到|了解|瞭解|明白|辛苦了";
+  const ACK_FILL = "好的|好喔|好唷|好哦|好|okok|ok|ｏｋ|嗯嗯|嗯|恩恩|恩|非常|太|您們|你們|您|你|囉|喔|哦|唷|啦|耶|了|的|顧問|老師|回覆|協助|幫忙|說明|解答";
+  const ACK_ALL = new RegExp(`^(?:${ACK_CORE}|${ACK_FILL})+$`);
+  const ACK_HAS = new RegExp(ACK_CORE);
+  function isAckText(text) {
+    if (/[?？]/.test(text || "")) return false;
+    const n = String(text || "")
+      .replace(/@\S+\s*/g, "")
+      .replace(/\([A-Za-z0-9 ]+\)/g, "") // LINE 內建表情的文字代碼
+      .replace(/[\s~～!！.。,，、…^\-_（）()\p{Extended_Pictographic}\uFE0F\u200D]/gu, "")
+      .toLowerCase();
+    return ACK_HAS.test(n) && ACK_ALL.test(n);
+  }
+  const isAckMessage = (m) => m.type === "sticker" || (m.type === "text" && isAckText(m.text));
+
+  // 要檢查「上次回覆之後的所有客戶訊息」，不能只看最後一則。抓不到或範圍不夠一律當作要回。
+  const ackCache = {}; // bot+chat -> { recv, ack }
+  function ackState(bot, chat, recv, sent) {
+    const k = bot + chat;
+    if (ackCache[k]?.recv === recv) return ackCache[k].ack;
+    const entry = (ackCache[k] = { recv, ack: false });
+    api(`/api/v3/bots/${bot}/chats/${chat}/messages`).then((j) => {
+      const items = j.list || [];
+      const since = Math.max(sent, ...items.filter((m) => m.type === "messageSent").map((m) => m.timestamp));
+      if (!since || !items.some((m) => m.timestamp <= since)) return;
+      const pending = items.filter((m) => m.type === "message" && m.message && m.timestamp > since);
+      entry.ack = pending.length > 0 && pending.every((m) => isAckMessage(m.message));
+    }).catch((e) => { delete ackCache[k]; log("ack check failed", e); });
+    return false;
+  }
+
+  // ---------- 手動解除紅標 ----------
+  // 記下解除時間；客戶之後再傳訊息就會重新提醒。只存在這個瀏覽器。
+  const dismissKey = (bot, chat) => `lra:dismiss:${bot}:${chat}`;
+  function dismissCurrent() {
+    const r = route();
+    if (!r?.chat) return;
+    LS.setItem(dismissKey(r.bot, r.chat), String(Date.now()));
+    applyListFlags();
+    toast("已解除此聊天室的提醒；客戶再傳訊息會重新提醒。");
+  }
+
   // ---------- 聊天室列表「點開未回」 ----------
   // 客戶最後一則訊息之後：有人點開（lastReadAt 較晚）、但官方帳號還沒回（lastSentAt 較早）。
   // 伺服器沒有記錄是哪位管理員點開的，只能標出時間。
   function applyListFlags() {
+    const bot = route()?.bot;
     for (const li of document.querySelectorAll(".list-group-item-chat")) {
       const p = li.__vue__ && li.__vue__.chatModel && li.__vue__.chatModel.payload;
       if (!p) continue;
@@ -265,8 +312,11 @@
       const ev = p.latestEvent || {};
       const sent = Math.max(p.lastSentAt || 0, ev.type === "messageSent" ? ev.timestamp : 0);
       const recv = Math.max(p.lastReceivedAt || 0, ev.type === "message" ? ev.timestamp : 0);
-      const flag = p.read && !p.done && !p.spam && recv > sent && p.lastReadAt >= recv;
-      const txt = flag ? `點開未回 ${fmt(p.lastReadAt)}` : "";
+      let flag = p.read && !p.done && !p.spam && recv > sent && p.lastReadAt >= recv;
+      const chat = p.chatId || (li.querySelector('a[href*="/chat/"]')?.getAttribute("href") || "").split("/chat/")[1];
+      if (flag && chat && Number(LS.getItem(dismissKey(bot, chat))) >= recv) flag = false;
+      const ack = flag && chat ? ackState(bot, chat, recv, sent) : false;
+      const txt = flag ? `${ack ? "可能不用回" : "點開未回"} ${fmt(p.lastReadAt)}` : "";
       let b = li.querySelector(".lra-flag");
       if (!txt) { if (b) b.remove(); continue; }
       if (b && b.textContent === txt) continue;
@@ -277,6 +327,7 @@
         col.appendChild(b);
       }
       b.textContent = txt;
+      b.style.background = ack ? "#9e9e9e" : "#e53935";
     }
   }
 
