@@ -1,8 +1,13 @@
 // ==UserScript==
 // @name         LINE OA 已讀工具
 // @namespace    neil.line-oa-read-tools
-// @version      0.4.0
-// @description  LINE 官方帳號網頁聊天：進聊天室不送出已讀；群組訊息下方標示誰讀到這裡；聊天室列表標示「點開未回」（道謝／收到類改灰標，可手動解除）。
+// @version      0.6.0
+// @description  LINE 官方帳號網頁聊天：進聊天室不送出已讀；群組訊息下方標示誰讀到這裡；聊天室列表標示「點開未回」（道謝／收到類改灰標，支援自訂與匯入同事名單，可手動解除）。
+// @author       NeilLee93
+// @homepageURL  https://github.com/NeilLee93/line-oa-read-tools
+// @supportURL   https://github.com/NeilLee93/line-oa-read-tools/issues
+// @downloadURL  https://raw.githubusercontent.com/NeilLee93/line-oa-read-tools/main/line-oa-read-tools.user.js
+// @updateURL    https://raw.githubusercontent.com/NeilLee93/line-oa-read-tools/main/line-oa-read-tools.user.js
 // @match        https://chat.line.biz/*
 // @run-at       document-start
 // @sandbox      raw
@@ -194,10 +199,14 @@
       info.className = "lra-info";
       const dismiss = el("button", btnCss + "#e53935;background:#fff;color:#e53935", "解除紅標");
       dismiss.onclick = dismissCurrent;
-      bar.append(toggle, check, mark, dismiss, info);
+      const staffBtn = el("button", btnCss + "#aaa;background:#fff;color:#333");
+      staffBtn.className = "lra-staff";
+      staffBtn.onclick = openStaffModal;
+      bar.append(toggle, check, mark, dismiss, staffBtn, info);
       host.appendChild(bar);
     }
     paintToggle();
+    paintStaffBtn();
     const info = bar.querySelector(".lra-info");
     const txt = isGroup(route()?.chat) && noRecordNames.length ? `無已讀紀錄 ${noRecordNames.length} 人` : "";
     if (info.textContent !== txt) { info.textContent = txt; info.title = noRecordNames.join("、"); }
@@ -209,6 +218,12 @@
     t.textContent = on ? "隱藏已讀：開" : "隱藏已讀：關";
     t.style.background = on ? "#06c755" : "#fff";
     t.style.color = on ? "#fff" : "#06c755";
+  }
+  function paintStaffBtn() {
+    const b = document.querySelector(".lra-bar .lra-staff");
+    if (!b) return;
+    const txt = `同事名單 (${staffNames.length})`;
+    if (b.textContent !== txt) b.textContent = txt;
   }
 
   // ---------- 訊息下方「讀到這裡」 ----------
@@ -273,20 +288,151 @@
   }
   const isAckMessage = (m) => m.type === "sticker" || (m.type === "text" && isAckText(m.text));
 
+  // ---------- 同事名單管理（僅存於本機瀏覽器） ----------
+  // 同事用個人 LINE 在群組回覆也算已回覆。名稱需完全相同（忽略空格、全半形、大小寫）。
+  const KEY_STAFF = "lra:staffNames";
+  const normName = (n) => String(n || "").normalize("NFKC").replace(/\s/g, "").toLowerCase();
+  function cleanStaffList(arr) {
+    const seen = new Set();
+    const out = [];
+    for (const item of arr || []) {
+      const name = String(item || "").trim();
+      const key = normName(name);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push(name);
+    }
+    return out;
+  }
+  function parseStaffText(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return [];
+    if (s[0] === "[" || s[0] === "{") {
+      try {
+        const parsed = JSON.parse(s);
+        const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.staffNames) ? parsed.staffNames : null;
+        if (arr) return cleanStaffList(arr);
+      } catch { /* 退回純文字逐行解析 */ }
+    }
+    return cleanStaffList(s.split(/\r?\n/));
+  }
+  function loadStaffNames() {
+    try {
+      const parsed = JSON.parse(LS.getItem(KEY_STAFF) || "[]");
+      return Array.isArray(parsed) ? cleanStaffList(parsed) : [];
+    } catch { return []; }
+  }
+  let staffNames = loadStaffNames();
+  let STAFF = new Set(staffNames.map(normName));
+  function saveStaffNames(list) {
+    staffNames = cleanStaffList(list);
+    LS.setItem(KEY_STAFF, JSON.stringify(staffNames));
+    STAFF = new Set(staffNames.map(normName));
+    for (const k of Object.keys(stateCache)) delete stateCache[k];
+    paintStaffBtn();
+    applyListFlags();
+  }
+  function exportStaffFile(list) {
+    const payload = JSON.stringify({ staffNames: cleanStaffList(list) }, null, 2) + "\n";
+    const blob = new Blob([payload], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "line-oa-staff-names.json";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+  function openStaffModal() {
+    document.querySelector(".lra-modal")?.remove();
+    const overlay = el("div", "position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:100000;display:flex;align-items:center;justify-content:center;padding:16px");
+    overlay.className = "lra-modal";
+    const card = el("div", "background:#fff;color:#222;border-radius:8px;padding:16px;width:min(440px,95vw);box-shadow:0 8px 30px rgba(0,0,0,.25);font-size:13px;line-height:1.5");
+    const heading = el("div", "font-size:15px;font-weight:600;margin-bottom:6px", "同事名單設定");
+    const desc = el("div", "font-size:12px;color:#666;margin-bottom:10px", "群組中由下列同事用個人 LINE 回覆時，不顯示「點開未回」提醒。名單僅儲存在本機瀏覽器；每行一個名稱（忽略空格、全半形與大小寫）。");
+    const ta = el("textarea", "width:100%;height:190px;box-sizing:border-box;padding:8px;border:1px solid #ccc;border-radius:4px;font-size:13px;resize:vertical;font-family:inherit");
+    ta.placeholder = "每行輸入一個同事的 LINE 顯示名稱...";
+    ta.value = staffNames.join("\n");
+
+    const fileInput = document.createElement("input");
+    fileInput.type = "file";
+    fileInput.accept = ".json,.txt,application/json,text/plain";
+    fileInput.style.display = "none";
+    fileInput.onchange = async () => {
+      const f = fileInput.files && fileInput.files[0];
+      fileInput.value = "";
+      if (!f) return;
+      try {
+        const list = parseStaffText(await f.text());
+        if (!list.length) { toast("檔案中沒有有效的同事名稱", 3500); return; }
+        ta.value = list.join("\n");
+        saveStaffNames(list);
+        toast(`已匯入並儲存 ${staffNames.length} 位同事名單`);
+      } catch (e) {
+        toast("匯入失敗：" + e.message, 4000);
+      }
+    };
+
+    const close = () => {
+      document.removeEventListener("keydown", onKey);
+      overlay.remove();
+    };
+    const onKey = (e) => { if (e.key === "Escape") close(); };
+    document.addEventListener("keydown", onKey);
+    overlay.onclick = (e) => { if (e.target === overlay) close(); };
+
+    const footer = el("div", "display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap");
+    const left = el("div", "display:flex;gap:6px");
+    const right = el("div", "display:flex;gap:6px");
+    const impBtn = el("button", btnCss + "#06c755;background:#fff;color:#06c755;padding:4px 10px", "匯入檔案");
+    impBtn.onclick = () => fileInput.click();
+    const expBtn = el("button", btnCss + "#aaa;background:#fff;color:#333;padding:4px 10px", "匯出檔案");
+    expBtn.onclick = () => {
+      const list = parseStaffText(ta.value);
+      exportStaffFile(list);
+      toast(`已匯出 ${list.length} 位同事名單（line-oa-staff-names.json）`);
+    };
+    const cancelBtn = el("button", btnCss + "#aaa;background:#fff;color:#333;padding:4px 12px", "取消");
+    cancelBtn.onclick = close;
+    const saveBtn = el("button", btnCss + "#06c755;background:#06c755;color:#fff;padding:4px 12px", "儲存");
+    saveBtn.onclick = () => {
+      saveStaffNames(parseStaffText(ta.value));
+      close();
+      toast(`已儲存 ${staffNames.length} 位同事名單`);
+    };
+
+    left.append(impBtn, expBtn);
+    right.append(cancelBtn, saveBtn);
+    footer.append(left, right);
+    card.append(heading, desc, ta, fileInput, footer);
+    overlay.appendChild(card);
+    document.body.appendChild(overlay);
+  }
+  async function staffIds(bot, chat) {
+    if (!isGroup(chat) || !STAFF.size) return new Set(); // 一對一聊天只有客戶本人
+    const list = await members(bot, chat).catch((e) => (log("members failed", e), []));
+    return new Set(list.filter((u) => STAFF.has(normName(u.name))).map((u) => u.userId));
+  }
+
   // 要檢查「上次回覆之後的所有客戶訊息」，不能只看最後一則。抓不到或範圍不夠一律當作要回。
-  const ackCache = {}; // bot+chat -> { recv, ack }
-  function ackState(bot, chat, recv, sent) {
+  // 狀態：red = 要回；grey = 可能不用回；none = 同事已回，不提醒。
+  const stateCache = {}; // bot+chat -> { recv, state }
+  function replyState(bot, chat, recv, sent) {
     const k = bot + chat;
-    if (ackCache[k]?.recv === recv) return ackCache[k].ack;
-    const entry = (ackCache[k] = { recv, ack: false });
-    api(`/api/v3/bots/${bot}/chats/${chat}/messages`).then((j) => {
+    if (stateCache[k]?.recv === recv) return stateCache[k].state;
+    const entry = (stateCache[k] = { recv, state: "red" });
+    Promise.all([api(`/api/v3/bots/${bot}/chats/${chat}/messages`), staffIds(bot, chat)]).then(([j, staff]) => {
       const items = j.list || [];
-      const since = Math.max(sent, ...items.filter((m) => m.type === "messageSent").map((m) => m.timestamp));
+      const isStaff = (m) => m.type === "message" && staff.has(m.source?.userId);
+      const staffAt = Math.max(0, ...items.filter(isStaff).map((m) => m.timestamp));
+      const since = Math.max(sent, staffAt, ...items.filter((m) => m.type === "messageSent").map((m) => m.timestamp));
       if (!since || !items.some((m) => m.timestamp <= since)) return;
-      const pending = items.filter((m) => m.type === "message" && m.message && m.timestamp > since);
-      entry.ack = pending.length > 0 && pending.every((m) => isAckMessage(m.message));
-    }).catch((e) => { delete ackCache[k]; log("ack check failed", e); });
-    return false;
+      const pending = items.filter((m) => m.type === "message" && m.message && !isStaff(m) && m.timestamp > since);
+      if (!pending.length) { if (since === staffAt) entry.state = "none"; }
+      else if (pending.every((m) => isAckMessage(m.message))) entry.state = "grey";
+    }).catch((e) => { delete stateCache[k]; log("reply check failed", e); });
+    return entry.state;
   }
 
   // ---------- 手動解除紅標 ----------
@@ -315,7 +461,9 @@
       let flag = p.read && !p.done && !p.spam && recv > sent && p.lastReadAt >= recv;
       const chat = p.chatId || (li.querySelector('a[href*="/chat/"]')?.getAttribute("href") || "").split("/chat/")[1];
       if (flag && chat && Number(LS.getItem(dismissKey(bot, chat))) >= recv) flag = false;
-      const ack = flag && chat ? ackState(bot, chat, recv, sent) : false;
+      const state = flag && chat ? replyState(bot, chat, recv, sent) : "red";
+      if (state === "none") flag = false;
+      const ack = state === "grey";
       const txt = flag ? `${ack ? "可能不用回" : "點開未回"} ${fmt(p.lastReadAt)}` : "";
       let b = li.querySelector(".lra-flag");
       if (!txt) { if (b) b.remove(); continue; }
