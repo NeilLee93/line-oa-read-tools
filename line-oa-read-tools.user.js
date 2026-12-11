@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LINE OA 已讀工具
 // @namespace    neil.line-oa-read-tools
-// @version      0.7.0
+// @version      0.7.1
 // @description  LINE 官方帳號網頁聊天：進聊天室不送出已讀；群組訊息下方標示誰讀到這裡；聊天室列表標示「點開未回」（道謝／收到類改灰標、客戶收回訊息不提醒，支援自訂與匯入同事名單，可手動解除）；顯示對方已讀時間；更新後顯示更新內容。
 // @author       NeilLee93
 // @homepageURL  https://github.com/NeilLee93/line-oa-read-tools
@@ -21,8 +21,11 @@
 
   const LS = window.localStorage;
   // 改版時同步更新 @version、VERSION 與 CHANGES（最新放最前面）
-  const VERSION = "0.7.0";
+  const VERSION = "0.7.1";
   const CHANGES = [
+    { v: "0.7.1", date: "2026-12-11", items: [
+      "修正收回的訊息有時跑到當天最上方（日期列下、接著較早的訊息），不在原本位置的問題",
+    ] },
     { v: "0.7.0", date: "2026-12-11", items: [
       "客戶收回訊息、且我們已讀後，聊天室列表不再顯示紅標「點開未回」",
       "訊息下方顯示對方幾點已讀（一對一聊天顯示「已讀 時間」，群組顯示「名字 時間」）",
@@ -498,6 +501,7 @@
     main.appendChild(bubble);
     b.classList.add("lra-recall");
     b.dataset.msg = x.id;
+    b.dataset.t = x.t;
     return b;
   }
   function applyRecalled() {
@@ -510,27 +514,45 @@
       for (const n of document.querySelectorAll("[data-lra-hidden]")) { n.style.display = ""; delete n.dataset.lraHidden; }
       return;
     }
-    // 定位點：畫面上的訊息（時間來自訊息 API）與日期分隔列（自帶 data-timestamp），依時間排序
+    // 定位點：畫面上的訊息（時間來自訊息 API）與日期分隔列，依時間排序。
+    // 日期列的 data-timestamp 不是當天 0 點，而是當天某則訊息的時間（可能比收回的訊息只早幾毫秒），
+    // 直接拿來比會把收回的訊息排到日期列正下方，所以改用當天 0 點
+    const dayStart = (t) => new Date(t).setHours(0, 0, 0, 0);
     const shown = [
       ...[...layout.querySelectorAll(".chat-body[data-id]")].map((body) => ({ host: body.closest(".chat"), t: msgTimes[body.dataset.id] })),
-      ...[...layout.querySelectorAll(".chatsys-date[data-timestamp]")].map((d) => ({ host: d, t: Number(d.dataset.timestamp) })),
+      ...[...layout.querySelectorAll(".chatsys-date[data-timestamp]")].map((d) => ({ host: d, t: dayStart(Number(d.dataset.timestamp)) })),
     ].filter((v) => v.host && v.t).sort((a, b) => a.t - b.t);
     if (!shown.length) return;
+    const isOurs = (n) => n && /\blra-(mark|recall)\b/.test(n.className);
     for (const x of want) {
-      if (layout.querySelector(`.lra-recall[data-msg="${x.id}"]`)) continue;
-      // 同一位客戶的訊息當樣板，外觀才會跟原本一樣（頭像、名字）
-      const tpl = (x.s && layout.querySelector(`.chat-header [data-sender-id="${x.s}"]`)?.closest(".chat"))
-        || [...layout.querySelectorAll(".chat:not(.chat-reverse):not(.lra-recall)")].find((c) => c.querySelector(".chat-body[data-id]"));
-      const node = recallBubble(x, tpl);
       const before = shown.filter((v) => v.t <= x.t).pop();
+      let node = layout.querySelector(`.lra-recall[data-msg="${x.id}"]`);
+      // 已經插過的也每次檢查位置：插入當下畫面可能還沒畫完（只有日期列可對），之後要移回正確位置
+      if (node) {
+        if (before) {
+          let p = node.previousElementSibling;
+          while (isOurs(p)) p = p.previousElementSibling;
+          if (p === before.host) continue;
+        } else {
+          let n = node.nextElementSibling;
+          while (isOurs(n)) n = n.nextElementSibling;
+          if (n === shown[0].host) continue;
+        }
+      } else {
+        // 同一位客戶的訊息當樣板，外觀才會跟原本一樣（頭像、名字）
+        const tpl = (x.s && layout.querySelector(`.chat-header [data-sender-id="${x.s}"]`)?.closest(".chat"))
+          || [...layout.querySelectorAll(".chat:not(.chat-reverse):not(.lra-recall)")].find((c) => c.querySelector(".chat-body[data-id]"));
+        node = recallBubble(x, tpl);
+      }
       if (before) {
         let anchor = before.host;
-        // 跳過已讀標示與先插入的收回訊息（want 依時間排序，所以順序不會亂）
-        while (anchor.nextElementSibling && /\blra-(mark|recall)\b/.test(anchor.nextElementSibling.className)) anchor = anchor.nextElementSibling;
+        // 跳過已讀標示與時間較早的收回訊息，維持時間順序
+        while (isOurs(anchor.nextElementSibling) && anchor.nextElementSibling !== node
+          && !(anchor.nextElementSibling.classList.contains("lra-recall") && Number(anchor.nextElementSibling.dataset.t) > x.t)) anchor = anchor.nextElementSibling;
         anchor.insertAdjacentElement("afterend", node);
       } else if (x.t >= shown[0].t - 86400e3) {
         shown[0].host.insertAdjacentElement("beforebegin", node);
-      }
+      } else node.remove();
     }
     // 有了看得到內容的泡泡，就藏起 LINE 原本那行「已收回訊息」提示：每個泡泡對應它之後第一行還沒被認領的提示
     const notices = [...layout.querySelectorAll(".chatsys:not(.chatsys-date)")].filter((n) => /收回/.test(n.textContent));
