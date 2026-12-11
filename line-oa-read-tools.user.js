@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         LINE OA 已讀工具
 // @namespace    neil.line-oa-read-tools
-// @version      0.6.0
-// @description  LINE 官方帳號網頁聊天：進聊天室不送出已讀；群組訊息下方標示誰讀到這裡；聊天室列表標示「點開未回」（道謝／收到類改灰標，支援自訂與匯入同事名單，可手動解除）。
+// @version      0.7.0
+// @description  LINE 官方帳號網頁聊天：進聊天室不送出已讀；群組訊息下方標示誰讀到這裡；聊天室列表標示「點開未回」（道謝／收到類改灰標、客戶收回訊息不提醒，支援自訂與匯入同事名單，可手動解除）；顯示對方已讀時間；更新後顯示更新內容。
 // @author       NeilLee93
 // @homepageURL  https://github.com/NeilLee93/line-oa-read-tools
 // @supportURL   https://github.com/NeilLee93/line-oa-read-tools/issues
@@ -20,6 +20,32 @@
   window.__lraLoaded = true;
 
   const LS = window.localStorage;
+  // 改版時同步更新 @version、VERSION 與 CHANGES（最新放最前面）
+  const VERSION = "0.7.0";
+  const CHANGES = [
+    { v: "0.7.0", date: "2026-12-11", items: [
+      "客戶收回訊息、且我們已讀後，聊天室列表不再顯示紅標「點開未回」",
+      "訊息下方顯示對方幾點已讀（一對一聊天顯示「已讀 時間」，群組顯示「名字 時間」）",
+      "更新後自動顯示這次更新內容；標題列新增版本按鈕，可隨時查看更新紀錄",
+      "保存客戶訊息：客戶收回後，訊息仍顯示在聊天室原本的位置，並標示「已收回」（可用「保存收回內容」按鈕關閉）",
+      "工具列重新整理：常用功能留在外面，檢查不讀、同事名單、保存收回內容、更新紀錄收進 ⚙ 選單；解除紅標只在有提醒時出現",
+      "收回的訊息只留一個看得到內容的泡泡，不再重複顯示 LINE 原本的「已收回訊息」提示",
+      "修正即時連線重複建立、每個事件收到兩次的問題",
+    ] },
+    { v: "0.6.0", date: "2026-12-06", items: [
+      "新增同事名單管理：可編輯、匯入、匯出，名單只存在本機瀏覽器",
+      "新增自動更新連結",
+    ] },
+    { v: "0.4.0", date: "2026-12-04", items: [
+      "客戶只回貼圖或「謝謝／收到／了解」時改顯示灰標「可能不用回」",
+      "新增「解除紅標」按鈕",
+    ] },
+    { v: "0.3.1", date: "2026-12-04", items: [
+      "群組訊息下方標示誰已讀到這裡",
+      "聊天室列表新增「點開未回」提醒",
+    ] },
+    { v: "0.2.0", date: "2026-12-03", items: ["初始版本：點開聊天室不送出已讀、記錄群組已讀"] },
+  ];
   const KEY_HIDE = "lra:hideRead";
   const isMarkAsRead = (u) => /\/markAsRead(\?|$)/.test(String(u || ""));
   const chatOfUrl = (u) => (String(u || "").match(/\/chats\/([UCR][0-9a-f]{32})\//) || [])[1];
@@ -88,19 +114,96 @@
   // 儲存：lra:wm:{bot}:{chat} = { userId: watermark }；lra:lastId:{bot} = SSE 最後事件 id
   const wmKey = (bot, chat) => `lra:wm:${bot}:${chat}`;
   const getWm = (bot, chat) => JSON.parse(LS.getItem(wmKey(bot, chat)) || "{}");
+  // watermark 是對方已讀當下的時間，所以同時就是「幾點已讀」
   function saveRead(bot, chat, userId, wm) {
     if (!userId || userId === bot) return;
     const o = getWm(bot, chat);
     if (!o[userId] || o[userId] < wm) { o[userId] = wm; LS.setItem(wmKey(bot, chat), JSON.stringify(o)); }
   }
 
+  // ---------- 客戶收回的訊息 ----------
+  // 收回的訊息有時從訊息列表消失，有時留著但帶收回標記；兩種都要處理。
+  // 也記下 SSE 收回事件的訊息 id：lra:unsent:{bot}:{chat} = [messageId]
+  const unsentKey = (bot, chat) => `lra:unsent:${bot}:${chat}`;
+  const getUnsent = (bot, chat) => new Set(JSON.parse(LS.getItem(unsentKey(bot, chat)) || "[]"));
+  function saveUnsent(bot, chat, id) {
+    if (!chat || !id) return;
+    const s = getUnsent(bot, chat);
+    s.add(String(id));
+    LS.setItem(unsentKey(bot, chat), JSON.stringify([...s].slice(-50)));
+  }
+  const isUnsendEvent = (d) => /unsen/i.test(d.subEvent || "") || /unsen/i.test((d.payload && d.payload.type) || "");
+  const unsentIdOf = (p) => p.messageId || (p.unsend && p.unsend.messageId) || (p.message && p.message.id) || p.id;
+  function isUnsentMsg(m, ids) {
+    const msg = m.message || {};
+    if (ids.has(String(msg.id))) return true;
+    // 不看訊息文字，避免客戶打的字剛好含 unsend
+    const meta = JSON.stringify({ ...m, message: { ...msg, text: undefined } });
+    return /unsen/i.test(meta);
+  }
+
+  // ---------- 保存收回前的內容 ----------
+  // 腳本看過的客戶訊息先存在本機；之後被收回就拿存下的內容顯示。
+  // 沒看過的（收到時網頁沒開、也沒補抓到）就救不回來。
+  // LINE 只能收回 24 小時內的訊息，所以一般訊息只留 48 小時；已收回的留 30 天。
+  // lra:msg:{bot}:{chat} = { messageId: { t: 時間, s: 傳送者 userId, x: 內容, r: 已收回 } }
+  const KEY_SHOW_UNSENT = "lra:showUnsent";
+  const showUnsent = () => LS.getItem(KEY_SHOW_UNSENT) !== "0"; // 預設開啟
+  const msgKey = (bot, chat) => `lra:msg:${bot}:${chat}`;
+  const getMsgs = (bot, chat) => { try { return JSON.parse(LS.getItem(msgKey(bot, chat)) || "{}"); } catch { return {}; } };
+  function putMsgs(bot, chat, o) {
+    const now = Date.now();
+    for (const [id, v] of Object.entries(o)) if (now - v.t > (v.r ? 30 : 2) * 86400e3) delete o[id];
+    try { LS.setItem(msgKey(bot, chat), JSON.stringify(o)); } catch (e) { log("cache full", e); }
+  }
+  function msgText(msg) {
+    if (msg.type === "text") return String(msg.text || "").slice(0, 1000);
+    const names = { sticker: "貼圖", image: "圖片", video: "影片", audio: "語音", file: "檔案", location: "位置" };
+    const extra = msg.fileName || msg.title || msg.address || "";
+    return `[${names[msg.type] || msg.type || "訊息"}]${extra ? " " + extra : ""}`;
+  }
+  // 只存客戶（非官方帳號）傳的、還沒收回的訊息
+  function cacheMsgs(bot, chat, items, unsentIds) {
+    if (!showUnsent() || !chat) return;
+    const o = getMsgs(bot, chat);
+    let changed = false;
+    for (const m of items) {
+      const msg = m.message;
+      if (m.type !== "message" || !msg || !msg.id || o[msg.id] || isUnsentMsg(m, unsentIds)) continue;
+      if (Date.now() - m.timestamp > 2 * 86400e3) continue;
+      o[msg.id] = { t: m.timestamp, s: m.source?.userId || "", x: msgText(msg) };
+      changed = true;
+    }
+    if (changed) putMsgs(bot, chat, o);
+  }
+  // 找出收回的訊息：列表裡帶收回標記的，或存過、在列表涵蓋的時間範圍內卻不見了的
+  function findRecalled(bot, chat, items, unsentIds) {
+    const o = getMsgs(bot, chat);
+    const msgItems = items.filter((m) => m.message && m.message.id);
+    if (!msgItems.length) return [];
+    const ids = new Set(msgItems.map((m) => String(m.message.id)));
+    const oldest = Math.min(...msgItems.map((m) => m.timestamp));
+    let changed = false;
+    for (const m of msgItems) {
+      const id = m.message.id;
+      if (o[id] && !o[id].r && isUnsentMsg(m, unsentIds)) { o[id].r = 1; changed = true; }
+    }
+    for (const [id, v] of Object.entries(o)) {
+      if (!v.r && (unsentIds.has(id) || (v.t >= oldest && !ids.has(id)))) { v.r = 1; changed = true; }
+    }
+    if (changed) putMsgs(bot, chat, o);
+    return Object.entries(o).filter(([, v]) => v.r).map(([id, v]) => ({ id, ...v })).sort((a, b) => a.t - b.t);
+  }
+
   // 伺服器只接受真實存在的事件 id 做補抓（自己算的時間戳 id 會被拒）。
   // 所以第一次安裝只能從現在開始記錄；之後用存下的 lastId 補回離線期間的事件。
-  let es = null, esBot = null, retry = 0;
+  let es = null, esBot = null, retry = 0, connecting = false;
   async function connectSse(bot) {
-    if (es && esBot === bot) return;
+    // 主迴圈每秒呼叫；連線建立要等 API，期間不能再開第二條，否則每個事件都會收到兩次
+    if ((es || connecting) && esBot === bot) return;
     if (es) es.close();
     esBot = bot;
+    connecting = true;
     try {
       const c = await csrf();
       const t = await api(`/api/v1/bots/${bot}/streamingApiToken`, {
@@ -117,8 +220,18 @@
         retry = 0; gotAny = true;
         if (ev.lastEventId) LS.setItem(`lra:lastId:${bot}`, ev.lastEventId);
         let d; try { d = JSON.parse(ev.data); } catch { return; }
+        // 除錯用：最近 30 筆事件，可在主控台看 window.__lraSse
+        (window.__lraSse ||= []).push(d); if (window.__lraSse.length > 30) window.__lraSse.shift();
         const p = d.payload || {};
-        if (d.subEvent === "chatRead" && p.read) saveRead(bot, d.chatId, p.source && p.source.userId, p.read.watermark);
+        if (d.subEvent === "chatRead" && p.read) {
+          saveRead(bot, d.chatId, p.source && p.source.userId, p.read.watermark);
+        } else {
+          // 新訊息、收回等事件：讓列表重新判斷要不要提醒
+          if (isUnsendEvent(d)) saveUnsent(bot, d.chatId, unsentIdOf(p));
+          else if (p.message && p.message.id) cacheMsgs(bot, d.chatId, [{ type: "message", timestamp: p.timestamp || d.timestamp || Date.now(), source: p.source, message: p.message }], getUnsent(bot, d.chatId));
+          delete stateCache[bot + d.chatId];
+          log("sse", d.subEvent, d.chatId);
+        }
         if (route()?.chat === d.chatId) scheduleRefresh();
       });
       es.addEventListener("ping", (ev) => { if (ev.lastEventId) LS.setItem(`lra:lastId:${bot}`, ev.lastEventId); });
@@ -130,7 +243,9 @@
         setTimeout(() => connectSse(bot), Math.min(30000, 2000 * 2 ** retry++));
       };
       log("SSE connected", bot, "from", lastId);
+      connecting = false;
     } catch (e) {
+      connecting = false;
       log("SSE failed", e); es = null;
       setTimeout(() => connectSse(bot), Math.min(30000, 2000 * 2 ** retry++));
     }
@@ -179,34 +294,115 @@
     } catch (e) { toast("檢查失敗：" + e.message); }
   }
 
+  // 工具列分三層（功能性極簡：拿掉雜訊，但常用功能不藏）：
+  // 1. 常駐：隱藏已讀狀態、送出已讀（只有隱藏已讀開著才需要）
+  // 2. 情境：解除紅標只在這個聊天室有提醒時出現；無已讀紀錄人數只在群組有時顯示
+  // 3. ⚙ 選單：檢查不讀、同事名單、保存收回內容、更新紀錄這些偶爾才用的
+  function injectStyle() {
+    if (document.getElementById("lra-style")) return;
+    const st = document.createElement("style");
+    st.id = "lra-style";
+    st.textContent = `
+      .lra-bar{display:flex;gap:6px;align-items:center;margin-top:6px;font-size:12px;min-height:24px}
+      .lra-btn{height:24px;padding:0 10px;border:1px solid #d9d9d9;border-radius:12px;background:#fff;color:#333;font-size:12px;cursor:pointer;white-space:nowrap;display:inline-flex;align-items:center;gap:5px}
+      .lra-btn:hover{background:#f5f5f5}
+      .lra-btn[hidden]{display:none}
+      .lra-dot{width:8px;height:8px;border-radius:50%;background:#bbb}
+      .lra-on .lra-dot{background:#06c755}
+      .lra-on{border-color:#06c755;color:#06a648}
+      .lra-danger{color:#e53935;border-color:#f2b8b5}
+      .lra-gear{width:24px;padding:0;justify-content:center;font-size:14px;color:#666}
+      .lra-info{color:#999;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-left:auto}
+      .lra-menu{position:fixed;inset:auto;margin:0;padding:4px 0;border:1px solid #e0e0e0;border-radius:8px;background:#fff;box-shadow:0 6px 24px rgba(0,0,0,.15);min-width:210px;font-size:13px;color:#222}
+      .lra-menu button{display:flex;width:100%;align-items:center;justify-content:space-between;gap:12px;padding:7px 14px;border:0;background:none;font-size:13px;color:#222;cursor:pointer;text-align:left}
+      .lra-menu button:hover{background:#f5f5f5}
+      .lra-menu .lra-sub{color:#999;font-size:12px}
+      .lra-menu hr{border:0;border-top:1px solid #eee;margin:4px 0}
+      .lra-switch{width:30px;height:16px;border-radius:8px;background:#ccc;position:relative;flex:none}
+      .lra-switch::after{content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:#fff;transition:left .15s}
+      .lra-switch.on{background:#06c755}
+      .lra-switch.on::after{left:16px}
+    `;
+    document.head.appendChild(st);
+  }
+  function menuItem(label, sub, onclick) {
+    const b = el("button");
+    b.append(el("span", "", label));
+    if (sub) b.append(sub);
+    b.onclick = onclick;
+    return b;
+  }
+  function buildMenu(gear) {
+    const menu = el("div");
+    menu.className = "lra-menu";
+    menu.setAttribute("popover", "");
+    const hide = () => menu.hidePopover?.();
+    const check = menuItem("檢查不讀", el("span", "", ""), () => { hide(); checkHidden(); });
+    check.title = "確認點開這個聊天室後，伺服器沒有記成已讀";
+    const staff = menuItem("同事名單", el("span", ""), () => { hide(); openStaffModal(); });
+    staff.lastChild.className = "lra-sub lra-staff-n";
+    const sw = el("span"); sw.className = "lra-switch lra-unsent-sw";
+    const unsent = menuItem("保存收回內容", sw, () => { LS.setItem(KEY_SHOW_UNSENT, showUnsent() ? "0" : "1"); paintToggle(); scheduleRefresh(); });
+    unsent.title = "保存客戶訊息，收回後仍顯示原本內容（只存在本機瀏覽器）";
+    const verSub = el("span", "", `v${VERSION}`); verSub.className = "lra-sub";
+    const ver = menuItem("更新紀錄", verSub, () => { hide(); openChangelog(null); });
+    menu.append(check, staff, unsent, el("hr"), ver);
+    // 選單在最上層顯示，打開時對齊到齒輪按鈕右下
+    menu.addEventListener("toggle", (e) => {
+      if (e.newState !== "open") return;
+      const r = gear.getBoundingClientRect();
+      menu.style.top = `${r.bottom + 4}px`;
+      menu.style.left = `${Math.max(8, r.right - menu.offsetWidth)}px`;
+    });
+    gear.popoverTargetElement = menu;
+    return menu;
+  }
+  // 目前聊天室在列表上有沒有提醒標籤
+  function currentFlagged() {
+    const chat = route()?.chat;
+    if (!chat) return false;
+    for (const li of document.querySelectorAll(".list-group-item-chat")) {
+      const p = li.__vue__?.chatModel?.payload;
+      if (p && p.chatId === chat) return !!li.querySelector(".lra-flag");
+    }
+    return false;
+  }
   function ensureToolbar() {
     // 放在聊天室標題下方另起一行，不擠掉原本的標題與圖示
     const title = document.querySelector("#content-secondary .sub-header h4");
     const host = title && title.closest(".border-bottom");
     if (!host) return;
+    injectStyle();
     let bar = host.querySelector(":scope > .lra-bar");
     if (!bar) {
-      bar = el("div", "display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:6px");
+      bar = el("div");
       bar.className = "lra-bar";
-      const toggle = el("button", btnCss + "#06c755");
-      toggle.className = "lra-toggle";
+      const toggle = el("button");
+      toggle.className = "lra-btn lra-toggle";
+      toggle.append(el("span"), el("span"));
+      toggle.firstChild.className = "lra-dot";
       toggle.onclick = () => { LS.setItem(KEY_HIDE, hideRead() ? "0" : "1"); paintToggle(); };
-      const check = el("button", btnCss + "#aaa;background:#fff;color:#333", "檢查不讀");
-      check.onclick = checkHidden;
-      const mark = el("button", btnCss + "#aaa;background:#fff;color:#333", "送出已讀");
+      const mark = el("button", "", "送出已讀");
+      mark.className = "lra-btn lra-mark-btn";
+      mark.title = "手動讓客戶看到已讀";
       mark.onclick = markCurrentRead;
-      const info = el("span", "font-size:12px;color:#888;white-space:nowrap");
-      info.className = "lra-info";
-      const dismiss = el("button", btnCss + "#e53935;background:#fff;color:#e53935", "解除紅標");
+      const dismiss = el("button", "", "解除紅標");
+      dismiss.className = "lra-btn lra-danger lra-dismiss";
+      dismiss.title = "不用回這個聊天室；客戶再傳訊息會重新提醒";
       dismiss.onclick = dismissCurrent;
-      const staffBtn = el("button", btnCss + "#aaa;background:#fff;color:#333");
-      staffBtn.className = "lra-staff";
-      staffBtn.onclick = openStaffModal;
-      bar.append(toggle, check, mark, dismiss, staffBtn, info);
+      const info = el("span");
+      info.className = "lra-info";
+      const gear = el("button");
+      gear.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h0a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h0a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v0a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
+      gear.className = "lra-btn lra-gear";
+      gear.title = "更多功能與設定";
+      bar.append(toggle, mark, dismiss, info, gear, buildMenu(gear));
       host.appendChild(bar);
     }
     paintToggle();
     paintStaffBtn();
+    const dismiss = bar.querySelector(".lra-dismiss"), flagged = currentFlagged();
+    if (dismiss.hidden === flagged) dismiss.hidden = !flagged;
     const info = bar.querySelector(".lra-info");
     const txt = isGroup(route()?.chat) && noRecordNames.length ? `無已讀紀錄 ${noRecordNames.length} 人` : "";
     if (info.textContent !== txt) { info.textContent = txt; info.title = noRecordNames.join("、"); }
@@ -215,43 +411,141 @@
     const t = document.querySelector(".lra-bar .lra-toggle");
     if (!t) return;
     const on = hideRead();
-    t.textContent = on ? "隱藏已讀：開" : "隱藏已讀：關";
-    t.style.background = on ? "#06c755" : "#fff";
-    t.style.color = on ? "#fff" : "#06c755";
+    t.classList.toggle("lra-on", on);
+    t.lastChild.textContent = on ? "隱藏已讀" : "已讀照常送出";
+    t.title = on ? "點開聊天室不會讓客戶看到已讀。按一下關閉" : "點開聊天室會照常送出已讀。按一下開啟隱藏已讀";
+    const m = document.querySelector(".lra-bar .lra-mark-btn");
+    if (m && m.hidden === on) m.hidden = !on;
+    const sw = document.querySelector(".lra-unsent-sw");
+    if (sw) sw.classList.toggle("on", showUnsent());
   }
   function paintStaffBtn() {
-    const b = document.querySelector(".lra-bar .lra-staff");
+    const b = document.querySelector(".lra-staff-n");
     if (!b) return;
-    const txt = `同事名單 (${staffNames.length})`;
+    const txt = `${staffNames.length} 人`;
     if (b.textContent !== txt) b.textContent = txt;
   }
 
   // ---------- 訊息下方「讀到這裡」 ----------
-  let marks = {}; // messageId -> [名字]
+  // 已讀時間只能從安裝後、且網頁開著（或之後補抓得到）的已讀事件得知；沒記到時間就只標名字。
+  let marks = {}; // messageId -> [「名字 時間」]
+  let recalled = []; // 目前聊天室收回的訊息 [{ id, t, s, x }]
+  let msgTimes = {}; // 目前聊天室 messageId -> 時間，用來把收回的訊息插回原位
   async function refresh() {
     const r = route();
-    marks = {}; noRecordNames = [];
-    if (!r?.chat || !isGroup(r.chat)) return;
+    marks = {}; noRecordNames = []; recalled = []; msgTimes = {};
+    if (!r?.chat) return;
     try {
-      const [list, msgs] = await Promise.all([members(r.bot, r.chat), api(`/api/v3/bots/${r.bot}/chats/${r.chat}/messages`)]);
+      const group = isGroup(r.chat);
+      const [list, msgs] = await Promise.all([
+        group ? members(r.bot, r.chat) : [{ userId: r.chat, name: "已讀" }], // 一對一聊天的 chatId 就是客戶的 userId
+        api(`/api/v3/bots/${r.bot}/chats/${r.chat}/messages`),
+      ]);
       if (route()?.chat !== r.chat) return;
       const wm = getWm(r.bot, r.chat);
+      // 訊息 API 也帶有 chatRead 事件（watermark 就是已讀當下的時間），補上腳本沒即時收到的已讀
+      for (const m of msgs.list || []) {
+        const u = m.type === "chatRead" && m.source?.userId, w = m.read?.watermark;
+        if (u && w && u !== r.bot && !(wm[u] >= w)) { wm[u] = w; saveRead(r.bot, r.chat, u, w); }
+      }
       const items = (msgs.list || []).filter((m) => m.message && m.message.id).sort((a, b) => a.timestamp - b.timestamp);
+      for (const m of items) msgTimes[m.message.id] = m.timestamp;
+      if (showUnsent()) {
+        const unsentIds = getUnsent(r.bot, r.chat);
+        recalled = findRecalled(r.bot, r.chat, msgs.list || [], unsentIds);
+        cacheMsgs(r.bot, r.chat, msgs.list || [], unsentIds);
+        if (group) for (const x of recalled) x.name = (list.find((u) => u.userId === x.s) || {}).name;
+      }
       for (const u of list) {
         if (u.userId === r.bot) continue;
         const w = wm[u.userId];
-        if (!w) { noRecordNames.push(u.name); continue; }
+        if (!w) { if (group) noRecordNames.push(u.name); continue; }
         let target = null;
         for (const m of items) if (m.timestamp <= w) target = m; else break;
-        if (target) (marks[target.message.id] ||= []).push(u.name); // 比載入範圍還舊的就不標
+        const label = `${u.name} ${fmt(w)}`; // watermark 就是已讀時間
+        if (target) (marks[target.message.id] ||= []).push(label); // 比載入範圍還舊的就不標
       }
     } catch (e) { log("refresh failed", e); }
     applyMarks();
+    paintToggle();
   }
   let refreshTimer;
   const scheduleRefresh = () => { clearTimeout(refreshTimer); refreshTimer = setTimeout(refresh, 500); };
 
+  // 收回的訊息 LINE 會從畫面拿掉，所以照時間插回原本的位置，做成跟客戶訊息一樣的泡泡，加上「已收回」標示
+  function recallBubble(x, template) {
+    let b;
+    if (template) {
+      b = template.cloneNode(true);
+      b.querySelector(".chat-body")?.removeAttribute("data-id");
+      b.querySelector(".chat-sub .dropdown")?.remove();
+      b.querySelector(".chat-footer")?.replaceChildren();
+      const main = b.querySelector(".chat-main");
+      if (main) main.replaceChildren(el("div", "", ""));
+      const time = [...b.querySelectorAll(".chat-sub span")].pop();
+      if (time) time.textContent = ` ${fmt(x.t)} `;
+    } else {
+      b = el("div", "display:flex;margin:4px 8px");
+      b.appendChild(el("div", "chat-main"));
+    }
+    const header = b.querySelector(".chat-header span");
+    if (header && x.name) header.textContent = x.name;
+    const main = b.querySelector(".chat-main");
+    main.replaceChildren();
+    const bubble = el("div", "border:1.5px dashed #fb8c00;background:#fff8ef;border-radius:16px;padding:6px 12px;max-width:480px;white-space:pre-wrap;word-break:break-word;color:#555");
+    bubble.appendChild(el("div", "font-size:11px;color:#e65100;margin-bottom:2px", "已收回"));
+    bubble.appendChild(el("div", "", x.x));
+    main.appendChild(bubble);
+    b.classList.add("lra-recall");
+    b.dataset.msg = x.id;
+    return b;
+  }
+  function applyRecalled() {
+    const want = showUnsent() ? recalled : [];
+    const ids = new Set(want.map((x) => x.id));
+    for (const n of document.querySelectorAll(".lra-recall")) if (!ids.has(n.dataset.msg)) n.remove();
+    const layout = document.querySelector("#chat-message-layout");
+    if (!layout) return;
+    if (!want.length) {
+      for (const n of document.querySelectorAll("[data-lra-hidden]")) { n.style.display = ""; delete n.dataset.lraHidden; }
+      return;
+    }
+    // 定位點：畫面上的訊息（時間來自訊息 API）與日期分隔列（自帶 data-timestamp），依時間排序
+    const shown = [
+      ...[...layout.querySelectorAll(".chat-body[data-id]")].map((body) => ({ host: body.closest(".chat"), t: msgTimes[body.dataset.id] })),
+      ...[...layout.querySelectorAll(".chatsys-date[data-timestamp]")].map((d) => ({ host: d, t: Number(d.dataset.timestamp) })),
+    ].filter((v) => v.host && v.t).sort((a, b) => a.t - b.t);
+    if (!shown.length) return;
+    for (const x of want) {
+      if (layout.querySelector(`.lra-recall[data-msg="${x.id}"]`)) continue;
+      // 同一位客戶的訊息當樣板，外觀才會跟原本一樣（頭像、名字）
+      const tpl = (x.s && layout.querySelector(`.chat-header [data-sender-id="${x.s}"]`)?.closest(".chat"))
+        || [...layout.querySelectorAll(".chat:not(.chat-reverse):not(.lra-recall)")].find((c) => c.querySelector(".chat-body[data-id]"));
+      const node = recallBubble(x, tpl);
+      const before = shown.filter((v) => v.t <= x.t).pop();
+      if (before) {
+        let anchor = before.host;
+        // 跳過已讀標示與先插入的收回訊息（want 依時間排序，所以順序不會亂）
+        while (anchor.nextElementSibling && /\blra-(mark|recall)\b/.test(anchor.nextElementSibling.className)) anchor = anchor.nextElementSibling;
+        anchor.insertAdjacentElement("afterend", node);
+      } else if (x.t >= shown[0].t - 86400e3) {
+        shown[0].host.insertAdjacentElement("beforebegin", node);
+      }
+    }
+    // 有了看得到內容的泡泡，就藏起 LINE 原本那行「已收回訊息」提示：每個泡泡對應它之後第一行還沒被認領的提示
+    const notices = [...layout.querySelectorAll(".chatsys:not(.chatsys-date)")].filter((n) => /收回/.test(n.textContent));
+    const claimed = new Set();
+    for (const bub of layout.querySelectorAll(".lra-recall")) {
+      const n = notices.find((x) => !claimed.has(x) && (bub.compareDocumentPosition(x) & Node.DOCUMENT_POSITION_FOLLOWING));
+      if (!n) continue;
+      claimed.add(n);
+      if (!n.dataset.lraHidden) { n.dataset.lraHidden = "1"; n.style.display = "none"; }
+    }
+    for (const n of notices) if (n.dataset.lraHidden && !claimed.has(n)) { n.style.display = ""; delete n.dataset.lraHidden; }
+  }
+
   function applyMarks() {
+    applyRecalled();
     for (const m of document.querySelectorAll(".lra-mark")) {
       const id = m.dataset.msg, want = marks[id] ? marks[id].join("、") : null;
       if (want !== m.textContent) m.remove();
@@ -260,8 +554,7 @@
       const body = document.querySelector(`#chat-message-layout .chat-body[data-id="${id}"]`);
       const host = body && body.closest(".chat");
       if (!host) continue;
-      const next = host.nextElementSibling;
-      if (next && next.classList.contains("lra-mark")) continue;
+      if (document.querySelector(`.lra-mark[data-msg="${id}"]`)) continue;
       // 插在整則訊息的下一行
       const mine = host.classList.contains("chat-reverse");
       const m = el("div", `font-size:11px;color:#06c755;margin:-4px 8px 8px;text-align:${mine ? "right" : "left"}`, names.join("、"));
@@ -416,7 +709,7 @@
   }
 
   // 要檢查「上次回覆之後的所有客戶訊息」，不能只看最後一則。抓不到或範圍不夠一律當作要回。
-  // 狀態：red = 要回；grey = 可能不用回；none = 同事已回，不提醒。
+  // 狀態：red = 要回；grey = 可能不用回；none = 同事已回或客戶已收回，不提醒。
   const stateCache = {}; // bot+chat -> { recv, state }
   function replyState(bot, chat, recv, sent) {
     const k = bot + chat;
@@ -424,11 +717,22 @@
     const entry = (stateCache[k] = { recv, state: "red" });
     Promise.all([api(`/api/v3/bots/${bot}/chats/${chat}/messages`), staffIds(bot, chat)]).then(([j, staff]) => {
       const items = j.list || [];
+      const unsentIds = getUnsent(bot, chat);
+      cacheMsgs(bot, chat, items, unsentIds);
       const isStaff = (m) => m.type === "message" && staff.has(m.source?.userId);
       const staffAt = Math.max(0, ...items.filter(isStaff).map((m) => m.timestamp));
       const since = Math.max(sent, staffAt, ...items.filter((m) => m.type === "messageSent").map((m) => m.timestamp));
+      const after = items.filter((m) => m.type === "message" && m.message && !isStaff(m) && m.timestamp > since);
+      const pending = after.filter((m) => !isUnsentMsg(m, unsentIds));
+      // 客戶收回：上次回覆後的客戶訊息全是收回的，或列表最新那則客戶訊息已經不見了
+      const recvGone = !items.some((m) => m.type === "message" && m.timestamp >= recv);
+      if (!pending.length && (after.length || recvGone)) {
+        entry.state = "none";
+        // 「最新訊息不見」也可能是列表還沒更新，一分鐘後再確認一次
+        if (recvGone) setTimeout(() => { if (stateCache[k] === entry) delete stateCache[k]; }, 60e3);
+        return;
+      }
       if (!since || !items.some((m) => m.timestamp <= since)) return;
-      const pending = items.filter((m) => m.type === "message" && m.message && !isStaff(m) && m.timestamp > since);
       if (!pending.length) { if (since === staffAt) entry.state = "none"; }
       else if (pending.every((m) => isAckMessage(m.message))) entry.state = "grey";
     }).catch((e) => { delete stateCache[k]; log("reply check failed", e); });
@@ -479,16 +783,53 @@
     }
   }
 
+  // ---------- 更新內容 ----------
+  // 版本號跟上次看過的不同就自動跳出；之前版本沒有記錄，所以舊使用者第一次只看這一版。
+  const KEY_SEEN = "lra:seenVersion";
+  const verNum = (v) => String(v || "0").split(".").map(Number);
+  const newer = (a, b) => { const x = verNum(a), y = verNum(b); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
+  function openChangelog(seen) {
+    document.querySelector(".lra-modal")?.remove();
+    const list = seen === null ? CHANGES : CHANGES.filter((c) => newer(c.v, seen || "0") && (seen || c.v === VERSION));
+    const overlay = el("div", "position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:100000;display:flex;align-items:center;justify-content:center;padding:16px");
+    overlay.className = "lra-modal";
+    const card = el("div", "background:#fff;color:#222;border-radius:8px;padding:16px;width:min(460px,95vw);max-height:80vh;overflow:auto;box-shadow:0 8px 30px rgba(0,0,0,.25);font-size:13px;line-height:1.6");
+    const heading = el("div", "font-size:15px;font-weight:600;margin-bottom:4px", seen === null ? "LINE OA 已讀工具：更新紀錄" : `LINE OA 已讀工具已更新到 v${VERSION}`);
+    card.appendChild(heading);
+    for (const c of list) {
+      card.appendChild(el("div", "font-weight:600;margin-top:10px;color:#06c755", `v${c.v}　${c.date}`));
+      const ul = el("ul", "margin:4px 0 0;padding-left:20px");
+      for (const it of c.items) ul.appendChild(el("li", "", it));
+      card.appendChild(ul);
+    }
+    const close = () => { document.removeEventListener("keydown", onKey); overlay.remove(); };
+    const onKey = (e) => { if (e.key === "Escape") close(); };
+    document.addEventListener("keydown", onKey);
+    overlay.onclick = (e) => { if (e.target === overlay) close(); };
+    const ok = el("button", btnCss + "#06c755;background:#06c755;color:#fff;padding:4px 14px;margin-top:14px;float:right", "知道了");
+    ok.onclick = close;
+    card.appendChild(ok);
+    overlay.appendChild(card);
+    document.body.appendChild(overlay);
+  }
+  function checkUpdated() {
+    const seen = LS.getItem(KEY_SEEN);
+    if (seen === VERSION) return;
+    LS.setItem(KEY_SEEN, VERSION);
+    openChangelog(seen || "");
+  }
+
   // ---------- 主迴圈 ----------
-  let lastPath = "";
+  let lastPath = "", updateChecked = false;
   setInterval(() => {
     if (!document.body) return;
+    if (!updateChecked) { updateChecked = true; checkUpdated(); }
     const r = route();
     if (r?.bot) connectSse(r.bot);
     if (location.pathname !== lastPath) {
       lastPath = location.pathname;
       if (r?.chat) openedAt[r.chat] = Date.now();
-      marks = {}; noRecordNames = [];
+      marks = {}; noRecordNames = []; recalled = [];
       scheduleRefresh();
     }
     // Vue 重繪會把插入的節點洗掉，定期補回
