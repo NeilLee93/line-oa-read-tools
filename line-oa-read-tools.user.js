@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LINE OA 已讀工具
 // @namespace    neil.line-oa-read-tools
-// @version      0.7.1
+// @version      0.7.2
 // @description  LINE 官方帳號網頁聊天：進聊天室不送出已讀；群組訊息下方標示誰讀到這裡；聊天室列表標示「點開未回」（道謝／收到類改灰標、客戶收回訊息不提醒，支援自訂與匯入同事名單，可手動解除）；顯示對方已讀時間；更新後顯示更新內容。
 // @author       NeilLee93
 // @homepageURL  https://github.com/NeilLee93/line-oa-read-tools
@@ -21,8 +21,12 @@
 
   const LS = window.localStorage;
   // 改版時同步更新 @version、VERSION 與 CHANGES（最新放最前面）
-  const VERSION = "0.7.1";
+  const VERSION = "0.7.2";
   const CHANGES = [
+    { v: "0.7.2", date: "2026-12-15", items: [
+      "修正我們剛送出的訊息被誤判成「客戶收回」、以收回泡泡顯示的問題（舊的誤判紀錄會自動清掉）",
+      "修正收回泡泡下方多出客戶過去訊息的問題",
+    ] },
     { v: "0.7.1", date: "2026-12-11", items: [
       "修正收回的訊息有時跑到當天最上方（日期列下、接著較早的訊息），不在原本位置的問題",
     ] },
@@ -173,6 +177,7 @@
     for (const m of items) {
       const msg = m.message;
       if (m.type !== "message" || !msg || !msg.id || o[msg.id] || isUnsentMsg(m, unsentIds)) continue;
+      if (!m.source?.userId || m.source.userId === bot) continue;
       if (Date.now() - m.timestamp > 2 * 86400e3) continue;
       o[msg.id] = { t: m.timestamp, s: m.source?.userId || "", x: msgText(msg) };
       changed = true;
@@ -189,9 +194,12 @@
     let changed = false;
     for (const m of msgItems) {
       const id = m.message.id;
+      // 舊版會把我們自己送出的訊息也存起來；列表裡看得到它其實不是客戶訊息，就刪掉
+      if (o[id] && (m.type !== "message" || m.source?.userId === bot)) { delete o[id]; changed = true; continue; }
       if (o[id] && !o[id].r && isUnsentMsg(m, unsentIds)) { o[id].r = 1; changed = true; }
     }
     for (const [id, v] of Object.entries(o)) {
+      if (!v.s || v.s === bot) { delete o[id]; changed = true; continue; } // 沒有傳送者或是官方帳號自己的，不是客戶訊息
       if (!v.r && (unsentIds.has(id) || (v.t >= oldest && !ids.has(id)))) { v.r = 1; changed = true; }
     }
     if (changed) putMsgs(bot, chat, o);
@@ -231,7 +239,8 @@
         } else {
           // 新訊息、收回等事件：讓列表重新判斷要不要提醒
           if (isUnsendEvent(d)) saveUnsent(bot, d.chatId, unsentIdOf(p));
-          else if (p.message && p.message.id) cacheMsgs(bot, d.chatId, [{ type: "message", timestamp: p.timestamp || d.timestamp || Date.now(), source: p.source, message: p.message }], getUnsent(bot, d.chatId));
+          // 只有客戶傳來的訊息才存；我們自己送出的（messageSent 等）不能當成客戶訊息存，否則會被誤判成「客戶收回」
+          else if (p.message && p.message.id && (p.type || d.subEvent) === "message" && p.source?.userId !== bot) cacheMsgs(bot, d.chatId, [{ type: "message", timestamp: p.timestamp || d.timestamp || Date.now(), source: p.source, message: p.message }], getUnsent(bot, d.chatId));
           delete stateCache[bot + d.chatId];
           log("sse", d.subEvent, d.chatId);
         }
@@ -480,7 +489,10 @@
     let b;
     if (template) {
       b = template.cloneNode(true);
-      b.querySelector(".chat-body")?.removeAttribute("data-id");
+      // 樣板可能是同一人連續好幾則訊息合在一起的區塊，只留第一則，否則會把客戶過去的訊息一起複製到收回泡泡下方
+      for (const extra of [...b.querySelectorAll(".chat-body")].slice(1)) extra.remove();
+      for (const n of b.querySelectorAll("[data-id]")) n.removeAttribute("data-id");
+      if (b.hasAttribute("data-id")) b.removeAttribute("data-id");
       b.querySelector(".chat-sub .dropdown")?.remove();
       b.querySelector(".chat-footer")?.replaceChildren();
       const main = b.querySelector(".chat-main");
