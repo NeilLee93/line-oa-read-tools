@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         LINE OA 已讀工具
 // @namespace    neil.line-oa-read-tools
-// @version      0.7.2
-// @description  LINE 官方帳號網頁聊天：進聊天室不送出已讀；群組訊息下方標示誰讀到這裡；聊天室列表標示「點開未回」（道謝／收到類改灰標、客戶收回訊息不提醒，支援自訂與匯入同事名單，可手動解除）；顯示對方已讀時間；更新後顯示更新內容。
+// @version      0.8.0
+// @description  LINE 官方帳號網頁聊天：進聊天室不送出已讀（送出訊息時自動已讀，可開關）；群組訊息下方標示誰讀到這裡；聊天室列表標示「點開未回」（道謝／收到類改灰標、客戶收回訊息不提醒，支援自訂與匯入同事名單，可手動解除）；顯示對方已讀時間；更新後顯示更新內容。
 // @author       NeilLee93
 // @homepageURL  https://github.com/NeilLee93/line-oa-read-tools
 // @supportURL   https://github.com/NeilLee93/line-oa-read-tools/issues
@@ -21,8 +21,11 @@
 
   const LS = window.localStorage;
   // 改版時同步更新 @version、VERSION 與 CHANGES（最新放最前面）
-  const VERSION = "0.7.2";
+  const VERSION = "0.8.0";
   const CHANGES = [
+    { v: "0.8.0", date: "2026-12-16", items: [
+      "新增「送出訊息自動已讀」：主動送出訊息（文字、貼圖、檔案等）後自動送出已讀，預設開啟，可在 ⚙ 選單開關",
+    ] },
     { v: "0.7.2", date: "2026-12-15", items: [
       "修正我們剛送出的訊息被誤判成「客戶收回」、以收回泡泡顯示的問題（舊的誤判紀錄會自動清掉）",
       "修正收回泡泡下方多出客戶過去訊息的問題",
@@ -54,20 +57,59 @@
     { v: "0.2.0", date: "2026-12-03", items: ["初始版本：點開聊天室不送出已讀、記錄群組已讀"] },
   ];
   const KEY_HIDE = "lra:hideRead";
+  const KEY_AUTO_READ = "lra:autoReadOnSend";
   const isMarkAsRead = (u) => /\/markAsRead(\?|$)/.test(String(u || ""));
+  const botOfUrl = (u) => (String(u || "").match(/\/bots\/(U[0-9a-f]{32})\//) || [])[1];
   const chatOfUrl = (u) => (String(u || "").match(/\/chats\/([UCR][0-9a-f]{32})\//) || [])[1];
+  const isSendMessage = (method, url) => {
+    if (String(method || "GET").toUpperCase() !== "POST") return false;
+    const u = String(url || "");
+    if (/unsen/i.test(u)) return false;
+    return /\/api\/v\d+\/bots\/U[0-9a-f]{32}(?:\/chats\/[UCR][0-9a-f]{32}\/(?:messages(?:\/[^/?]*send[^/?]*)?|send[^/?]*)|\/messages\/[^/?]*send[^/?]*)(?:\?|$)/i.test(u);
+  };
+  function chatOfBody(body) {
+    if (!body) return null;
+    if (typeof body === "string") {
+      const m = body.match(/"chatId"\s*:\s*"([UCR][0-9a-f]{32})"/);
+      return m ? m[1] : null;
+    }
+    if (typeof FormData !== "undefined" && body instanceof FormData) {
+      const v = body.get("chatId");
+      if (typeof v === "string" && /^[UCR][0-9a-f]{32}$/.test(v)) return v;
+      for (const val of body.values()) {
+        if (typeof val === "string") {
+          const m = val.match(/"chatId"\s*:\s*"([UCR][0-9a-f]{32})"/);
+          if (m) return m[1];
+        }
+      }
+      return null;
+    }
+    if (typeof URLSearchParams !== "undefined" && body instanceof URLSearchParams) {
+      const v = body.get("chatId");
+      return v && /^[UCR][0-9a-f]{32}$/.test(v) ? v : null;
+    }
+    return null;
+  }
+  function sendTarget(url, body) {
+    const r = route();
+    const bot = botOfUrl(url) || r?.bot;
+    const chat = chatOfUrl(url) || chatOfBody(body) || r?.chat;
+    return bot && chat ? { bot, chat } : null;
+  }
   const hideRead = () => LS.getItem(KEY_HIDE) !== "0"; // 預設開啟
+  const autoReadOnSend = () => LS.getItem(KEY_AUTO_READ) !== "0"; // 預設開啟
   const log = (...a) => console.debug("[LRA]", ...a);
   const blocked = {}; // chatId -> 本次開網頁後攔截次數
 
-  // ---------- 擋掉 markAsRead ----------
+  // ---------- 擋掉 markAsRead、偵測主動送出訊息 ----------
   const origOpen = XMLHttpRequest.prototype.open;
   const origSend = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.open = function (m, u) {
+    this.__lraMethod = m;
     this.__lraUrl = u;
     return origOpen.apply(this, arguments);
   };
-  XMLHttpRequest.prototype.send = function () {
+  XMLHttpRequest.prototype.send = function (body) {
     if (hideRead() && isMarkAsRead(this.__lraUrl)) {
       const c = chatOfUrl(this.__lraUrl);
       if (c) blocked[c] = (blocked[c] || 0) + 1;
@@ -80,18 +122,32 @@
       }, 0);
       return;
     }
+    if (autoReadOnSend() && isSendMessage(this.__lraMethod, this.__lraUrl)) {
+      const target = sendTarget(this.__lraUrl, body);
+      if (target) {
+        this.addEventListener("load", () => {
+          if (this.status >= 200 && this.status < 300) scheduleAutoRead(target.bot, target.chat);
+        }, { once: true });
+      }
+    }
     return origSend.apply(this, arguments);
   };
   const origFetch = window.fetch;
   window.fetch = function (input, init) {
-    const url = typeof input === "string" ? input : input && input.url;
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input && input.url;
+    const method = (init && init.method) || (input && typeof input !== "string" && !(input instanceof URL) && input.method) || "GET";
     if (hideRead() && isMarkAsRead(url)) {
       const c = chatOfUrl(url);
       if (c) blocked[c] = (blocked[c] || 0) + 1;
       log("blocked(fetch)", url);
       return Promise.resolve(new Response("{}", { status: 200, headers: { "content-type": "application/json" } }));
     }
-    return origFetch.apply(this, arguments);
+    const target = autoReadOnSend() && isSendMessage(method, url) ? sendTarget(url, init && init.body) : null;
+    const resPromise = origFetch.apply(this, arguments);
+    if (target) {
+      resPromise.then((res) => { if (res && res.ok) scheduleAutoRead(target.bot, target.chat); }, () => {});
+    }
+    return resPromise;
   };
 
   // ---------- 共用 ----------
@@ -278,15 +334,36 @@
   const btnCss = "font-size:12px;padding:2px 8px;border-radius:4px;cursor:pointer;white-space:nowrap;border:1px solid ";
   let noRecordNames = [];
 
-  async function markCurrentRead() {
-    const r = route();
-    if (!r?.chat) return;
+  async function sendMarkAsRead(bot, chat) {
     const c = await csrf();
     // 這支 API 只接受 PUT（POST 會回 405）
-    const res = await origFetch(`/api/v2/bots/${r.bot}/chats/${r.chat}/markAsRead`, {
+    return origFetch(`/api/v2/bots/${bot}/chats/${chat}/markAsRead`, {
       method: "PUT", credentials: "include",
       headers: { [c.headerName]: c.token, "content-type": "application/json" }, body: "{}",
     });
+  }
+
+  const autoReadTimers = {};
+  function scheduleAutoRead(bot, chat) {
+    if (!autoReadOnSend() || !bot || !chat) return;
+    const k = bot + chat;
+    clearTimeout(autoReadTimers[k]);
+    autoReadTimers[k] = setTimeout(async () => {
+      delete autoReadTimers[k];
+      if (!autoReadOnSend()) return;
+      try {
+        const res = await sendMarkAsRead(bot, chat);
+        log("auto markAsRead", chat, res.status);
+      } catch (e) {
+        log("auto markAsRead failed", chat, e);
+      }
+    }, 300);
+  }
+
+  async function markCurrentRead() {
+    const r = route();
+    if (!r?.chat) return;
+    const res = await sendMarkAsRead(r.bot, r.chat);
     toast(res.ok ? "已送出已讀（重新整理後未讀標示才會消失）" : `送出失敗：HTTP ${res.status}`);
   }
 
@@ -309,7 +386,7 @@
   // 工具列分三層（功能性極簡：拿掉雜訊，但常用功能不藏）：
   // 1. 常駐：隱藏已讀狀態、送出已讀（只有隱藏已讀開著才需要）
   // 2. 情境：解除紅標只在這個聊天室有提醒時出現；無已讀紀錄人數只在群組有時顯示
-  // 3. ⚙ 選單：檢查不讀、同事名單、保存收回內容、更新紀錄這些偶爾才用的
+  // 3. ⚙ 選單：檢查不讀、同事名單、送出訊息自動已讀、保存收回內容、更新紀錄這些偶爾才用的
   function injectStyle() {
     if (document.getElementById("lra-style")) return;
     const st = document.createElement("style");
@@ -353,12 +430,15 @@
     check.title = "確認點開這個聊天室後，伺服器沒有記成已讀";
     const staff = menuItem("同事名單", el("span", ""), () => { hide(); openStaffModal(); });
     staff.lastChild.className = "lra-sub lra-staff-n";
+    const arSw = el("span"); arSw.className = "lra-switch lra-autoread-sw";
+    const autoRead = menuItem("送出訊息自動已讀", arSw, () => { LS.setItem(KEY_AUTO_READ, autoReadOnSend() ? "0" : "1"); paintToggle(); });
+    autoRead.title = "主動送出訊息後自動送出已讀（即使隱藏已讀開啟）";
     const sw = el("span"); sw.className = "lra-switch lra-unsent-sw";
     const unsent = menuItem("保存收回內容", sw, () => { LS.setItem(KEY_SHOW_UNSENT, showUnsent() ? "0" : "1"); paintToggle(); scheduleRefresh(); });
     unsent.title = "保存客戶訊息，收回後仍顯示原本內容（只存在本機瀏覽器）";
     const verSub = el("span", "", `v${VERSION}`); verSub.className = "lra-sub";
     const ver = menuItem("更新紀錄", verSub, () => { hide(); openChangelog(null); });
-    menu.append(check, staff, unsent, el("hr"), ver);
+    menu.append(check, staff, autoRead, unsent, el("hr"), ver);
     // 選單在最上層顯示，打開時對齊到齒輪按鈕右下
     menu.addEventListener("toggle", (e) => {
       if (e.newState !== "open") return;
@@ -428,6 +508,8 @@
     t.title = on ? "點開聊天室不會讓客戶看到已讀。按一下關閉" : "點開聊天室會照常送出已讀。按一下開啟隱藏已讀";
     const m = document.querySelector(".lra-bar .lra-mark-btn");
     if (m && m.hidden === on) m.hidden = !on;
+    const arSw = document.querySelector(".lra-autoread-sw");
+    if (arSw) arSw.classList.toggle("on", autoReadOnSend());
     const sw = document.querySelector(".lra-unsent-sw");
     if (sw) sw.classList.toggle("on", showUnsent());
   }
