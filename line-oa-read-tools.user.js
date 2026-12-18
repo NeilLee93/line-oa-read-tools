@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LINE OA 已讀工具
 // @namespace    neil.line-oa-read-tools
-// @version      0.8.0
+// @version      0.8.1
 // @description  LINE 官方帳號網頁聊天：進聊天室不送出已讀（送出訊息時自動已讀，可開關）；群組訊息下方標示誰讀到這裡；聊天室列表標示「點開未回」（道謝／收到類改灰標、客戶收回訊息不提醒，支援自訂與匯入同事名單，可手動解除）；顯示對方已讀時間；更新後顯示更新內容。
 // @author       NeilLee93
 // @homepageURL  https://github.com/NeilLee93/line-oa-read-tools
@@ -21,8 +21,11 @@
 
   const LS = window.localStorage;
   // 改版時同步更新 @version、VERSION 與 CHANGES（最新放最前面）
-  const VERSION = "0.8.0";
+  const VERSION = "0.8.1";
   const CHANGES = [
+    { v: "0.8.1", date: "2026-12-18", items: [
+      "修正群組已讀標示偶爾出現同一人、同一時間重複兩次的問題",
+    ] },
     { v: "0.8.0", date: "2026-12-16", items: [
       "新增「送出訊息自動已讀」：主動送出訊息（文字、貼圖、檔案等）後自動送出已讀，預設開啟，可在 ⚙ 選單開關",
     ] },
@@ -525,17 +528,22 @@
   let marks = {}; // messageId -> [「名字 時間」]
   let recalled = []; // 目前聊天室收回的訊息 [{ id, t, s, x }]
   let msgTimes = {}; // 目前聊天室 messageId -> 時間，用來把收回的訊息插回原位
+  let refreshSeq = 0;
   async function refresh() {
     const r = route();
-    marks = {}; noRecordNames = []; recalled = []; msgTimes = {};
-    if (!r?.chat) return;
+    // 兩次 refresh 可能同時在等 API（網路慢、SSE 事件接連進來）。
+    // 結果先算在區域變數，只有最後一次 refresh 能寫回，否則兩次都把標示推進同一份 marks，同一人會出現兩次。
+    const seq = ++refreshSeq;
+    const newMarks = {}, newNoRecord = [], newMsgTimes = {};
+    let newRecalled = [];
+    if (!r?.chat) { marks = {}; noRecordNames = []; recalled = []; msgTimes = {}; return; }
     try {
       const group = isGroup(r.chat);
       const [list, msgs] = await Promise.all([
         group ? members(r.bot, r.chat) : [{ userId: r.chat, name: "已讀" }], // 一對一聊天的 chatId 就是客戶的 userId
         api(`/api/v3/bots/${r.bot}/chats/${r.chat}/messages`),
       ]);
-      if (route()?.chat !== r.chat) return;
+      if (route()?.chat !== r.chat || seq !== refreshSeq) return;
       const wm = getWm(r.bot, r.chat);
       // 訊息 API 也帶有 chatRead 事件（watermark 就是已讀當下的時間），補上腳本沒即時收到的已讀
       for (const m of msgs.list || []) {
@@ -543,23 +551,27 @@
         if (u && w && u !== r.bot && !(wm[u] >= w)) { wm[u] = w; saveRead(r.bot, r.chat, u, w); }
       }
       const items = (msgs.list || []).filter((m) => m.message && m.message.id).sort((a, b) => a.timestamp - b.timestamp);
-      for (const m of items) msgTimes[m.message.id] = m.timestamp;
+      for (const m of items) newMsgTimes[m.message.id] = m.timestamp;
       if (showUnsent()) {
         const unsentIds = getUnsent(r.bot, r.chat);
-        recalled = findRecalled(r.bot, r.chat, msgs.list || [], unsentIds);
+        newRecalled = findRecalled(r.bot, r.chat, msgs.list || [], unsentIds);
         cacheMsgs(r.bot, r.chat, msgs.list || [], unsentIds);
-        if (group) for (const x of recalled) x.name = (list.find((u) => u.userId === x.s) || {}).name;
+        if (group) for (const x of newRecalled) x.name = (list.find((u) => u.userId === x.s) || {}).name;
       }
+      const seen = new Set(); // 成員 API 若重複列出同一人，只標一次
       for (const u of list) {
-        if (u.userId === r.bot) continue;
+        if (u.userId === r.bot || seen.has(u.userId)) continue;
+        seen.add(u.userId);
         const w = wm[u.userId];
-        if (!w) { if (group) noRecordNames.push(u.name); continue; }
+        if (!w) { if (group) newNoRecord.push(u.name); continue; }
         let target = null;
         for (const m of items) if (m.timestamp <= w) target = m; else break;
         const label = `${u.name} ${fmt(w)}`; // watermark 就是已讀時間
-        if (target) (marks[target.message.id] ||= []).push(label); // 比載入範圍還舊的就不標
+        if (target) (newMarks[target.message.id] ||= []).push(label); // 比載入範圍還舊的就不標
       }
     } catch (e) { log("refresh failed", e); }
+    if (seq !== refreshSeq || route()?.chat !== r.chat) return;
+    marks = newMarks; noRecordNames = newNoRecord; recalled = newRecalled; msgTimes = newMsgTimes;
     applyMarks();
     paintToggle();
   }
