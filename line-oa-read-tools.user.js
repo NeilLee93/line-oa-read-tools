@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LINE OA 已讀工具
 // @namespace    neil.line-oa-read-tools
-// @version      0.10.0
+// @version      0.11.0
 // @description  LINE 官方帳號網頁聊天：進聊天室不送出已讀（送出訊息時自動已讀，可開關）；群組訊息下方標示誰讀到這裡；聊天室列表標示「點開未回」（道謝／收到類改灰標、客戶收回訊息不提醒，支援自訂與匯入同事名單，可手動解除）；顯示對方已讀時間；可選擇群組，在檔案過期前自動下載到本機資料夾；更新後顯示更新內容。
 // @author       NeilLee93
 // @homepageURL  https://github.com/NeilLee93/line-oa-read-tools
@@ -21,8 +21,13 @@
 
   const LS = window.localStorage;
   // 改版時同步更新 @version、VERSION 與 CHANGES（最新放最前面）
-  const VERSION = "0.10.0";
+  const VERSION = "0.11.0";
   const CHANGES = [
+    { v: "0.11.0", date: "2026-12-22", items: [
+      "重新整理「群組檔案備份」視窗：最上方直接用開關決定要不要備份這個群組，檔案和已開啟的群組分成兩個分頁，說明收進「使用說明」",
+      "檔案清單按日期分組，標出類型、時間和大小，並可只看圖片、影音或檔案",
+      "已開啟的群組會顯示檔案數和占用空間，大的排前面，方便決定要停掉哪些",
+    ] },
     { v: "0.10.0", date: "2026-12-22", items: [
       "「群組檔案備份」改成逐一選擇群組：只備份你開啟的群組，不再一次備份全部",
       "更新後所有群組都是未開啟，原本開著備份的人請到要備份的群組，從 ⚙ 選單重新開啟；已經存下來的檔案會保留",
@@ -1286,16 +1291,38 @@
     const s = document.querySelector(".lra-modal .lra-bk-status");
     if (!s) return;
     const txt = bkStatusText();
-    if (s.textContent !== txt) s.textContent = txt;
+    if (s.textContent !== txt) { s.textContent = txt; s.style.color = bkProg.phase === "" && bkProg.failed ? "#e53935" : ""; }
     const ov = s.closest(".lra-modal");
     if (bkProg.phase !== "pick" && ov.lraRev !== bkRev) ov.lraPaint();
+  }
+
+  // 備份清單的顯示用工具
+  const bkGroupOf = (it) => it.type === "video" || it.type === "audio" ? "av" : it.type;
+  const bkBytes = (items) => items.reduce((n, it) => n + (it.status === "done" ? it.size || 0 : 0), 0);
+  const bkSize = (n) => n >= 1 << 30 ? `${(n / 2 ** 30).toFixed(1)} GB` : n >= 1 << 20 ? `${(n / 2 ** 20).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`;
+  const bkUsage = (items) => { const n = items.filter((it) => it.status === "done").length; return n ? `${n} 個檔案・${bkSize(bkBytes(items))}` : "尚無已備份的檔案"; };
+  function bkDayLabel(t) {
+    const d = new Date(t), days = Math.round((new Date().setHours(0, 0, 0, 0) - new Date(t).setHours(0, 0, 0, 0)) / 86400e3);
+    return `${days === 0 ? "今天　" : days === 1 ? "昨天　" : ""}${bkStamp(t).day}（${"日一二三四五六"[d.getDay()]}）`;
+  }
+  const BK_ICONS = {
+    image: ["#1a73e8", '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="1.5"/><path d="m4 18 5-4 3 2 4-4 5 5"/>'],
+    video: ["#8e44ad", '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3z"/>'],
+    audio: ["#d35400", '<path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/>'],
+    file: ["#5f6368", '<path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5"/>'],
+  };
+  function bkIcon(it) {
+    const [color, path] = BK_ICONS[it.type] || BK_ICONS.file, s = el("span", `flex:none;display:flex;color:${color}`);
+    s.title = BK_KINDS[it.type] || "檔案";
+    s.innerHTML = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${path}</svg>`;
+    return s;
   }
 
   async function openBackupModal() {
     document.querySelector(".lra-modal")?.remove();
     const overlay = el("div", "position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:100000;display:flex;align-items:center;justify-content:center;padding:16px");
     overlay.className = "lra-modal";
-    const card = el("div", "background:#fff;color:#222;border-radius:8px;padding:16px;width:min(560px,95vw);max-height:85vh;overflow:auto;box-shadow:0 8px 30px rgba(0,0,0,.25);font-size:13px;line-height:1.6");
+    const card = el("div", "background:#fff;color:#222;border-radius:8px;padding:16px;width:min(520px,95vw);box-sizing:border-box;height:min(600px,85vh);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 8px 30px rgba(0,0,0,.25);font-size:13px;line-height:1.6");
     overlay.appendChild(card);
     const close = () => { document.removeEventListener("keydown", onKey); overlay.remove(); };
     const onKey = (e) => { if (e.key === "Escape") close(); };
@@ -1303,64 +1330,162 @@
     overlay.onclick = (e) => { if (e.target === overlay) close(); };
     document.body.appendChild(overlay);
 
-    const btn = (text, onclick, main) => { const b = el("button", btnCss + (main ? "#06c755;background:#06c755;color:#fff;padding:4px 12px" : "#aaa;background:#fff;color:#333;padding:4px 12px"), text); b.onclick = onclick; return b; };
+    const btn = (text, onclick, main) => { const b = el("button", btnCss + (main ? "#06c755;background:#06c755;color:#fff;padding:4px 12px" : "#ccc;background:#fff;color:#333;padding:3px 10px"), text); b.onclick = onclick; return b; };
+    const link = (text, onclick) => { const b = el("button", "border:0;background:none;padding:0;font-size:12px;color:#06a648;text-decoration:underline;cursor:pointer", text); b.onclick = onclick; return b; };
+    const ellipsis = "overflow:hidden;text-overflow:ellipsis;white-space:nowrap";
+    // 重畫時要保留的畫面狀態；一對一沒有檔案清單，直接看已開啟的群組
+    let tab = isGroup(route()?.chat) ? "files" : "groups", helpOpen = false, choosing = false, filter = "all", names = {}, paintSeq = 0;
+    const turnOn = async (r) => {
+      if (bkRoot ? (await bkRoot.handle.requestPermission(RW).catch(() => "")) !== "granted" : !(await bkPickFolder())) return;
+      bkState = "ready"; choosing = false;
+      if (!names[r.chat]) await loadName(r);
+      bkSetOn(r.bot, r.chat, names[r.chat] || "群組"); bkKick(); paint();
+    };
+    const loadName = (r) => api(`/api/v1/bots/${r.bot}/chats/${r.chat}`).then((j) => { names[r.chat] = j.profile?.name || ""; }, () => {});
     const paint = overlay.lraPaint = async () => {
       overlay.lraRev = bkRev;
-      const top = card.scrollTop;
-      const r = route(), rows = r?.chat && isGroup(r.chat) && bkSupported ? (await bkByChat(r.bot, r.chat).catch(() => [])).reverse() : [];
-      card.replaceChildren(el("div", "font-size:15px;font-weight:600;margin-bottom:6px", "群組檔案備份"));
-      const ul = el("ul", "margin:0 0 10px;padding-left:20px;font-size:12px;color:#666");
+      const r = route(), group = isGroup(r?.chat), seq = ++paintSeq;
+      const rows = group && bkSupported ? (await bkByChat(r.bot, r.chat).catch(() => [])).reverse() : [];
+      const here = group && bkOn(r.bot, r.chat), picked = r?.bot && bkSupported ? bkChats(r.bot) : [];
+      if (tab === "groups" && picked.length) {
+        await Promise.all(picked.map(async (p) => { p.items = await bkByChat(r.bot, p.chat).catch(() => []); }));
+        picked.sort((a, b) => bkBytes(b.items) - bkBytes(a.items));
+      }
+      if (seq !== paintSeq) return; // 讀取期間又重畫過，以最後一次為準
+      const top = card.querySelector(".lra-bk-list")?.scrollTop || 0;
+      card.replaceChildren();
+
+      const head = el("div", "display:flex;align-items:center;justify-content:space-between;margin-bottom:10px");
+      const x = el("button", "border:0;background:none;font-size:20px;line-height:1;color:#666;cursor:pointer;padding:4px", "×");
+      x.title = "關閉視窗"; x.setAttribute("aria-label", "關閉視窗"); x.onclick = close;
+      head.append(el("div", "font-size:15px;font-weight:600", "群組檔案備份"), x);
+      card.appendChild(head);
+
+      if (!bkSupported) {
+        card.appendChild(el("div", "color:#e53935", "這個瀏覽器不支援存到指定資料夾，請改用電腦版 Chrome 或 Edge。"));
+        return;
+      }
+
+      // 這個群組的開關
+      const box = el("div", "display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:8px;background:#f5f6f7");
+      const label = el("div", "flex:1;min-width:0");
+      label.append(
+        el("div", "font-weight:600;" + ellipsis, group ? names[r.chat] || picked.find((p) => p.chat === r.chat)?.name || "這個群組" : "一對一聊天室不備份"),
+        el("div", "font-size:12px;color:#666", !group ? "請點進要備份的群組，再從齒輪選單開啟" : here ? "檔案會在過期前自動存到你的資料夾" : "檔案 1～2 週會過期，開啟後自動存到你的資料夾"));
+      box.appendChild(label);
+      if (group) {
+        const sw = el("button", "border:0;background:none;padding:6px;cursor:pointer"), knob = el("span", "display:block");
+        knob.className = "lra-switch" + (here ? " on" : "");
+        sw.className = "lra-bk-sw";
+        sw.setAttribute("role", "switch"); sw.setAttribute("aria-checked", String(here)); sw.setAttribute("aria-label", "備份這個群組");
+        sw.appendChild(knob);
+        sw.onclick = () => {
+          if (here) { bkSetOn(r.bot, r.chat, null); paint(); }
+          else if (bkRoot) turnOn(r);
+          else { choosing = !choosing; paint(); }
+        };
+        box.appendChild(sw);
+      }
+      card.appendChild(box);
+
+      // 第一次開啟：先提醒再選資料夾
+      if (choosing && !bkRoot) {
+        const ask = el("div", "margin-top:8px;padding:10px 12px;border:1px solid #f0c36d;border-radius:8px;background:#fffaf0");
+        ask.appendChild(el("div", "margin-bottom:8px", "請選擇存放檔案的資料夾。客戶檔案可能含個資，請避開 Google 雲端硬碟、OneDrive 等會同步的資料夾。"));
+        ask.appendChild(btn("選擇資料夾並開始備份", () => turnOn(r), true));
+        card.appendChild(ask);
+      }
+
+      // 資料夾與狀態
+      const line = el("div", "display:flex;gap:4px 8px;align-items:center;flex-wrap:wrap;margin-top:8px;font-size:12px;color:#666");
+      if (bkRoot) line.append(el("span", "", `存到：${bkRoot.handle.name}`), link("更換", async () => { if (await bkPickFolder()) { bkKick(); paint(); } }));
+      if (bkRoot && bkEnabled()) line.appendChild(el("span", "color:#ccc", "｜"));
+      if (bkEnabled() && bkState !== "ready" && bkState !== "init") {
+        line.appendChild(el("span", "color:#e53935;font-weight:600", bkState === "prompt" ? "備份暫停：需要重新授權資料夾" : `備份暫停：${bkError || "尚未選擇資料夾"}`));
+        line.appendChild(bkRoot ? btn("恢復", async () => { await bkResume(); paint(); }, true) : btn("選擇資料夾", async () => { if (await bkPickFolder()) { bkKick(); paint(); } }, true));
+      }
+      const status = el("span");
+      status.className = "lra-bk-status";
+      line.appendChild(status);
+      card.appendChild(line);
+
+      const help = el("details", "margin-top:6px;font-size:12px;color:#666");
+      help.open = helpOpen;
+      help.ontoggle = () => { helpOpen = help.open; };
+      const ul = el("ul", "margin:4px 0 0;padding-left:20px");
       for (const t of [
         "只備份你開啟的群組，其他群組不會下載。",
-        "群組的檔案 1 週、圖片和影音 2 週後就會過期。開啟後，等於自動幫你按聊天室裡的「下載」，趁過期前存到你指定的本機資料夾。",
-        "只下載你的帳號本來就能下載的檔案；已經過期的救不回來。",
+        "群組的檔案 1 週、圖片和影音 2 週後就會過期。開啟後，等於自動幫你按聊天室裡的「下載」；已經過期的救不回來。",
         "只在這個網頁開著時運作，請至少每週開一次。",
-        `備份滿 ${BK_KEEP_DAYS} 天自動刪除。客戶檔案可能含個資，請選不會同步到雲端的資料夾。`,
+        `備份滿 ${BK_KEEP_DAYS} 天自動刪除。停止備份不會刪除已存下來的檔案。`,
+        "客戶檔案可能含個資，請選不會同步到雲端的資料夾。",
       ]) ul.appendChild(el("li", "", t));
-      card.appendChild(ul);
-      const acts = el("div", "display:flex;gap:6px;align-items:center;flex-wrap:wrap");
-      if (!bkSupported) acts.appendChild(el("span", "color:#e53935", "這個瀏覽器不支援存到指定資料夾，請改用電腦版 Chrome 或 Edge。"));
-      else {
-        const on = bkEnabled(), group = isGroup(r?.chat), here = group && bkOn(r.bot, r.chat);
-        const state = !group ? "一對一聊天室不備份" : !here ? "這個群組未開啟" : bkState === "ready" ? "這個群組備份中" : bkState === "prompt" ? "暫停：需要重新授權資料夾" : `暫停：${bkError || "尚未選擇資料夾"}`;
-        acts.append(el("span", `font-weight:600;color:${!here ? "#666" : bkState === "ready" ? "#06a648" : "#e53935"}`, state));
-        if (bkRoot) acts.append(el("span", "color:#666", `資料夾：${bkRoot.handle.name}`));
-        if (group && !here) acts.append(btn(bkRoot ? "備份這個群組" : "選擇資料夾並備份這個群組", async () => {
-          if (bkRoot ? (await bkRoot.handle.requestPermission(RW).catch(() => "")) !== "granted" : !(await bkPickFolder())) return;
-          const name = await api(`/api/v1/bots/${r.bot}/chats/${r.chat}`).then((j) => j.profile?.name, () => "");
-          bkState = "ready"; bkSetOn(r.bot, r.chat, name || "群組"); bkKick(); paint();
-        }, true));
-        if (on && bkRoot && (bkState === "prompt" || bkState === "error")) acts.append(btn("恢復", async () => { await bkResume(); paint(); }, true));
-        if (here) acts.append(btn("停止備份這個群組", () => { bkSetOn(r.bot, r.chat, null); paint(); }));
-        if (bkRoot || on) acts.append(btn("更換資料夾", async () => { if (await bkPickFolder()) { bkKick(); paint(); } }));
+      help.append(el("summary", "cursor:pointer", "使用說明"), ul);
+      card.appendChild(help);
+
+      // 分頁
+      const tabs = el("div", "display:flex;gap:16px;margin-top:12px;border-bottom:1px solid #e0e0e0");
+      tabs.setAttribute("role", "tablist");
+      for (const [id, text] of [...(group ? [["files", `這個群組的檔案（${rows.length}）`]] : []), ["groups", `已開啟的群組（${picked.length}）`]]) {
+        const on = tab === id;
+        const t = el("button", `border:0;background:none;padding:6px 2px;margin-bottom:-1px;font-size:13px;cursor:pointer;border-bottom:2px solid ${on ? "#06c755" : "transparent"};color:${on ? "#222" : "#666"};font-weight:${on ? 600 : 400}`, text);
+        t.setAttribute("role", "tab"); t.setAttribute("aria-selected", String(on));
+        t.onclick = () => { tab = id; card.querySelector(".lra-bk-list").scrollTop = 0; paint(); };
+        tabs.appendChild(t);
       }
-      card.appendChild(acts);
-      const status = el("div", "margin-top:6px;font-size:12px;color:#666", bkStatusText());
-      status.className = "lra-bk-status";
-      card.appendChild(status);
-      const picked = r?.bot && bkSupported ? bkChats(r.bot) : [];
-      card.appendChild(el("div", "font-weight:600;margin:14px 0 4px", `已開啟備份的群組（${picked.length}）`));
-      if (!picked.length) card.appendChild(el("div", "color:#999", "還沒有。請點進要備份的群組，再從齒輪選單開啟。"));
-      for (const { chat, name } of picked) {
-        const line = el("div", "display:flex;gap:8px;align-items:center;padding:5px 0;border-top:1px solid #eee");
-        line.append(el("div", "flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap", name), btn("停止", () => { bkSetOn(r.bot, chat, null); paint(); }));
-        card.appendChild(line);
+      card.appendChild(tabs);
+      const list = el("div", "flex:1;min-height:0;overflow:auto");
+      list.className = "lra-bk-list";
+      const empty = (t) => list.appendChild(el("div", "color:#767676;text-align:center;padding:32px 0", t));
+      const row = (...nodes) => { const d = el("div", "display:flex;gap:8px;align-items:center;padding:7px 2px;border-bottom:1px solid #eee"); d.append(...nodes); list.appendChild(d); };
+      if (tab === "files") {
+        if (!rows.length) empty(here ? "目前沒有檔案" : "開啟備份後，檔案會列在這裡");
+        else {
+          const bar = el("div", "display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:8px 0");
+          for (const [id, text] of [["all", "全部"], ["image", "圖片"], ["av", "影音"], ["file", "檔案"]]) {
+            const on = filter === id, n = rows.filter((it) => id === "all" || bkGroupOf(it) === id).length;
+            const b = el("button", `border:1px solid ${on ? "#06a648" : "#ddd"};border-radius:12px;background:${on ? "#e8f8ee" : "#fff"};color:${on ? "#067a37" : "#555"};padding:2px 10px;font-size:12px;cursor:pointer`, `${text} ${n}`);
+            b.setAttribute("aria-pressed", String(on));
+            b.onclick = () => { filter = id; card.querySelector(".lra-bk-list").scrollTop = 0; paint(); };
+            bar.appendChild(b);
+          }
+          const sum = el("span", "margin-left:auto;font-size:12px;color:#767676", bkUsage(rows));
+          sum.title = "依備份當時的紀錄計算；自行從資料夾刪掉的檔案仍會算在內";
+          bar.appendChild(sum);
+          card.appendChild(bar);
+        }
+        const shown = rows.filter((it) => filter === "all" || bkGroupOf(it) === filter);
+        if (rows.length && !shown.length) empty("沒有這類檔案");
+        let day = "";
+        for (const it of shown.slice(0, 200)) {
+          const d = bkStamp(it.t).day;
+          if (d !== day) { day = d; list.appendChild(el("div", "position:sticky;top:0;background:#fff;font-size:12px;font-weight:600;color:#666;padding:8px 2px 4px", bkDayLabel(it.t))); }
+          const info = el("div", "flex:1;min-width:0");
+          const name = el("div", ellipsis, it.name || BK_KINDS[it.type]);
+          name.title = it.name || "";
+          info.append(name, el("div", "font-size:11px;color:#767676", [it.sender, bkStamp(it.t).time.replace(/(..)(..)/, "$1:$2"), it.size ? bkSize(it.size) : ""].filter(Boolean).join("・")));
+          row(bkIcon(it), info, it.status === "done" ? btn("開啟", () => bkOpen(it)) : el("span", "font-size:11px;color:#767676", bkLabel(it)));
+        }
+        if (shown.length > 200) list.appendChild(el("div", "color:#767676;font-size:12px;padding:8px 0", "只列最近 200 筆，其餘請直接看資料夾。"));
+      } else {
+        if (!picked.length) empty("還沒有開啟備份的群組");
+        else {
+          const sum = el("div", "padding:8px 2px;font-size:12px;color:#767676", `合計 ${bkUsage(picked.flatMap((p) => p.items))}，占用空間大的排前面`);
+          sum.title = "依備份當時的紀錄計算；自行從資料夾刪掉的檔案仍會算在內";
+          card.appendChild(sum);
+        }
+        for (const { chat, name, items } of picked) {
+          const info = el("div", "flex:1;min-width:0");
+          info.append(el("div", ellipsis, name), el("div", "font-size:11px;color:#767676", bkUsage(items)));
+          row(info, btn("停止", () => { bkSetOn(r.bot, chat, null); paint(); }));
+        }
       }
-      card.appendChild(el("div", "font-weight:600;margin:14px 0 4px", `這個群組的檔案${rows.length ? `（${rows.length}）` : ""}`));
-      if (!rows.length) card.appendChild(el("div", "color:#999", r?.chat && !isGroup(r.chat) ? "這是一對一聊天室，不會備份；只備份群組的檔案。" : "目前沒有紀錄。"));
-      for (const it of rows.slice(0, 200)) {
-        const line = el("div", "display:flex;gap:8px;align-items:center;padding:5px 0;border-top:1px solid #eee");
-        const info = el("div", "flex:1;min-width:0");
-        info.append(el("div", "overflow:hidden;text-overflow:ellipsis;white-space:nowrap", it.name || BK_KINDS[it.type]), el("div", "font-size:11px;color:#999", `${it.sender}　${bkStamp(it.t).day} ${fmt(it.t).split(" ").pop()}`));
-        line.append(info, it.status === "done" ? btn("開啟", () => bkOpen(it)) : el("span", "font-size:11px;color:#999", bkLabel(it)));
-        card.appendChild(line);
-      }
-      if (rows.length > 200) card.appendChild(el("div", "color:#999;font-size:12px", "只列最近 200 筆，其餘請直接看資料夾。"));
-      const foot = el("div", "text-align:right;margin-top:12px");
-      foot.appendChild(btn("關閉視窗", close));
-      card.appendChild(foot);
-      card.scrollTop = top;
+      card.appendChild(list);
+      list.scrollTop = top;
+      paintBkStatus();
     };
+    const r0 = route();
+    if (isGroup(r0?.chat)) loadName(r0).then(() => { if (overlay.isConnected) paint(); });
     await paint();
   }
 
