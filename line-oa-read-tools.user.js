@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         LINE OA 已讀工具
 // @namespace    neil.line-oa-read-tools
-// @version      0.8.1
-// @description  LINE 官方帳號網頁聊天：進聊天室不送出已讀（送出訊息時自動已讀，可開關）；群組訊息下方標示誰讀到這裡；聊天室列表標示「點開未回」（道謝／收到類改灰標、客戶收回訊息不提醒，支援自訂與匯入同事名單，可手動解除）；顯示對方已讀時間；更新後顯示更新內容。
+// @version      0.9.0
+// @description  LINE 官方帳號網頁聊天：進聊天室不送出已讀（送出訊息時自動已讀，可開關）；群組訊息下方標示誰讀到這裡；聊天室列表標示「點開未回」（道謝／收到類改灰標、客戶收回訊息不提醒，支援自訂與匯入同事名單，可手動解除）；顯示對方已讀時間；群組檔案過期前自動下載到本機資料夾（預設關閉）；更新後顯示更新內容。
 // @author       NeilLee93
 // @homepageURL  https://github.com/NeilLee93/line-oa-read-tools
 // @supportURL   https://github.com/NeilLee93/line-oa-read-tools/issues
@@ -21,8 +21,14 @@
 
   const LS = window.localStorage;
   // 改版時同步更新 @version、VERSION 與 CHANGES（最新放最前面）
-  const VERSION = "0.8.1";
+  const VERSION = "0.9.0";
   const CHANGES = [
+    { v: "0.9.0", date: "2026-12-22", items: [
+      "新增「群組檔案備份」（預設關閉，從 ⚙ 選單開啟）：群組的檔案 1 週、圖片和影音 2 週就會過期，開啟後會趁過期前自動存到你指定的本機資料夾",
+      "運作方式等於自動幫你按聊天室裡的「下載」：只下載你的帳號本來就能下載的檔案，不會取得額外資料，已經過期的也救不回來",
+      "檔案直接存進資料夾，不佔用瀏覽器空間；網頁上只顯示誰、什麼時候、傳了什麼，按「開啟」就能看備份檔",
+      "只在網頁開著時運作，請至少每週開一次；備份保留 1 年後自動刪除",
+    ] },
     { v: "0.8.1", date: "2026-12-18", items: [
       "修正群組已讀標示偶爾出現同一人、同一時間重複兩次的問題",
     ] },
@@ -300,6 +306,7 @@
           if (isUnsendEvent(d)) saveUnsent(bot, d.chatId, unsentIdOf(p));
           // 只有客戶傳來的訊息才存；我們自己送出的（messageSent 等）不能當成客戶訊息存，否則會被誤判成「客戶收回」
           else if (p.message && p.message.id && (p.type || d.subEvent) === "message" && p.source?.userId !== bot) cacheMsgs(bot, d.chatId, [{ type: "message", timestamp: p.timestamp || d.timestamp || Date.now(), source: p.source, message: p.message }], getUnsent(bot, d.chatId));
+          if (p.message) bkOnMessage(bot, d.chatId, p.message);
           delete stateCache[bot + d.chatId];
           log("sse", d.subEvent, d.chatId);
         }
@@ -439,9 +446,12 @@
     const sw = el("span"); sw.className = "lra-switch lra-unsent-sw";
     const unsent = menuItem("保存收回內容", sw, () => { LS.setItem(KEY_SHOW_UNSENT, showUnsent() ? "0" : "1"); paintToggle(); scheduleRefresh(); });
     unsent.title = "保存客戶訊息，收回後仍顯示原本內容（只存在本機瀏覽器）";
+    const bkSub = el("span"); bkSub.className = "lra-sub lra-bk-state";
+    const backup = menuItem("群組檔案備份", bkSub, () => { hide(); openBackupModal(); });
+    backup.title = "趁過期前，自動把群組的檔案和圖片下載到本機資料夾";
     const verSub = el("span", "", `v${VERSION}`); verSub.className = "lra-sub";
     const ver = menuItem("更新紀錄", verSub, () => { hide(); openChangelog(null); });
-    menu.append(check, staff, autoRead, unsent, el("hr"), ver);
+    menu.append(check, staff, autoRead, unsent, backup, el("hr"), ver);
     // 選單在最上層顯示，打開時對齊到齒輪按鈕右下
     menu.addEventListener("toggle", (e) => {
       if (e.newState !== "open") return;
@@ -485,19 +495,27 @@
       dismiss.className = "lra-btn lra-danger lra-dismiss";
       dismiss.title = "不用回這個聊天室；客戶再傳訊息會重新提醒";
       dismiss.onclick = dismissCurrent;
+      const bkBtn = el("button", "", "恢復檔案備份");
+      bkBtn.className = "lra-btn lra-danger lra-bk-resume";
+      bkBtn.title = "群組檔案備份暫停中，按一下重新授權資料夾";
+      bkBtn.onclick = bkResume;
       const info = el("span");
       info.className = "lra-info";
       const gear = el("button");
       gear.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h0a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h0a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v0a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
       gear.className = "lra-btn lra-gear";
       gear.title = "更多功能與設定";
-      bar.append(toggle, mark, dismiss, info, gear, buildMenu(gear));
+      bar.append(toggle, mark, dismiss, bkBtn, info, gear, buildMenu(gear));
       host.appendChild(bar);
     }
     paintToggle();
     paintStaffBtn();
     const dismiss = bar.querySelector(".lra-dismiss"), flagged = currentFlagged();
     if (dismiss.hidden === flagged) dismiss.hidden = !flagged;
+    const bkBtn = bar.querySelector(".lra-bk-resume"), bkPaused = bkEnabled() && ["none", "prompt", "error"].includes(bkState);
+    if (bkBtn.hidden === bkPaused) bkBtn.hidden = !bkPaused;
+    const bkSub = bar.querySelector(".lra-bk-state"), bkTxt = !bkEnabled() ? "關閉" : bkPaused ? "暫停" : isGroup(route()?.chat) ? "開啟" : "開啟（一對一不備份）";
+    if (bkSub.textContent !== bkTxt) bkSub.textContent = bkTxt;
     const info = bar.querySelector(".lra-info");
     const txt = isGroup(route()?.chat) && noRecordNames.length ? `無已讀紀錄 ${noRecordNames.length} 人` : "";
     if (info.textContent !== txt) { info.textContent = txt; info.title = noRecordNames.join("、"); }
@@ -911,6 +929,421 @@
     }
   }
 
+  // ---------- 群組檔案自動備份 ----------
+  // 群組的檔案 1 週、圖片／影音 2 週就過期。這裡等於自動幫使用者按聊天室裡的「下載」，趁過期前存到指定的本機資料夾。
+  // 檔案邊下載邊寫進硬碟，一次一個，不放進記憶體或瀏覽器儲存空間；瀏覽器只記「誰、何時、傳了什麼、存在哪」。
+  // IndexedDB lra-backup：
+  //   kv    root:{n} = 資料夾 handle；curRoot = 目前用的 n；dir:{bot}:{chat} = 群組資料夾名；scan:{bot}:{chat} = { act, t }；lastClean
+  //   items 每個檔案一筆，status：pending 待下載／done 已備份／gone 過期前沒備份到
+  const KEY_BACKUP = "lra:backup";
+  const BK_KEEP_DAYS = 365;
+  const BK_LOOKBACK = 14 * 86400e3; // 最長的保存期限（圖片 2 週），再舊的必定已過期
+  const BK_SCAN_EVERY = 30 * 60e3;
+  const BK_KINDS = { image: "圖片", video: "影片", audio: "語音", file: "檔案" };
+  const bkSupported = typeof window.showDirectoryPicker === "function" && !!window.indexedDB && !!navigator.locks;
+  const bkEnabled = () => bkSupported && LS.getItem(KEY_BACKUP) === "1"; // 預設關閉
+  let bkRoot = null;       // { id, handle }
+  let bkState = "init";    // init / none 沒選資料夾 / prompt 待授權 / ready / error
+  let bkError = "";
+  let bkMap = {}, bkMapFor = ""; // 目前聊天室 messageId -> item，給訊息下方標示用
+  // 給備份視窗顯示進度：phase 為 "" 閒置／pick 等使用者選資料夾／wait 等其他分頁／scan 檢查中／save 下載中
+  const bkProg = { phase: "", left: 0, at: 0, saved: 0, failed: 0 };
+  let bkRev = 0; // 檔案紀錄有變動就加 1，備份視窗據此重畫清單
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  let bkDbP = null;
+  function bkDb() {
+    return (bkDbP ||= new Promise((ok, no) => {
+      const q = indexedDB.open("lra-backup", 1);
+      q.onupgradeneeded = () => {
+        q.result.createObjectStore("kv");
+        const s = q.result.createObjectStore("items", { keyPath: "key" });
+        s.createIndex("chat", ["bot", "chat", "t"]);
+        s.createIndex("status", "status");
+        s.createIndex("savedAt", "savedAt");
+      };
+      q.onsuccess = () => ok(q.result);
+      q.onerror = () => { bkDbP = null; no(q.error); };
+    }));
+  }
+  async function bkTx(store, mode, fn) {
+    const db = await bkDb();
+    return new Promise((ok, no) => {
+      const tx = db.transaction(store, mode), q = fn(tx.objectStore(store));
+      tx.oncomplete = () => ok(q && q.result);
+      tx.onerror = tx.onabort = () => no(tx.error);
+    });
+  }
+  const kvGet = (k) => bkTx("kv", "readonly", (s) => s.get(k));
+  const kvSet = (k, v) => bkTx("kv", "readwrite", (s) => s.put(v, k));
+  const itemGet = (k) => bkTx("items", "readonly", (s) => s.get(k));
+  const itemPut = (v) => bkTx("items", "readwrite", (s) => s.put(v));
+  const itemDel = (k) => bkTx("items", "readwrite", (s) => s.delete(k));
+  const bkByStatus = (st) => bkTx("items", "readonly", (s) => s.index("status").getAll(st));
+  const bkByChat = (bot, chat) => bkTx("items", "readonly", (s) => s.index("chat").getAll(IDBKeyRange.bound([bot, chat, 0], [bot, chat, Infinity])));
+
+  const RW = { mode: "readwrite" };
+  async function bkInit() {
+    try {
+      const id = await kvGet("curRoot");
+      const handle = id && await kvGet(`root:${id}`);
+      if (!handle) { bkState = "none"; return; }
+      bkRoot = { id, handle };
+      bkState = (await handle.queryPermission(RW)) === "granted" ? "ready" : "prompt";
+      if (bkState === "prompt" && bkEnabled()) toast("群組檔案備份暫停中：請在聊天室標題下方按「恢復檔案備份」重新授權資料夾", 6000);
+    } catch (e) { bkState = "error"; bkError = e.message; log("backup init failed", e); }
+  }
+  // 以下兩個都要由使用者點擊觸發，瀏覽器才准跳出選資料夾／授權視窗
+  async function bkPickFolder() {
+    let handle;
+    const prev = bkProg.phase;
+    bkProg.phase = "pick"; paintBkStatus();
+    try { handle = await window.showDirectoryPicker({ id: "lra-backup", ...RW }); }
+    catch (e) { if (e.name !== "AbortError") toast("無法使用這個資料夾：" + e.message, 5000); return false; }
+    finally { if (bkProg.phase === "pick") bkProg.phase = bkBusy ? prev : ""; paintBkStatus(); }
+    let id = 1;
+    for (let h; (h = await kvGet(`root:${id}`)); id++) if (await h.isSameEntry(handle)) break;
+    await kvSet(`root:${id}`, handle);
+    await kvSet("curRoot", id);
+    bkRoot = { id, handle }; bkState = "ready"; bkError = "";
+    return true;
+  }
+  async function bkResume() {
+    if (!bkRoot) return openBackupModal();
+    try {
+      if ((await bkRoot.handle.requestPermission(RW)) !== "granted") return toast("沒有取得資料夾權限，備份仍暫停");
+      bkState = "ready"; bkError = "";
+      bkKick();
+      toast("已恢復群組檔案備份");
+    } catch (e) { toast("無法恢復：" + e.message, 5000); }
+  }
+
+  // Windows 不允許的字元與保留檔名都換掉；檔名太長會超過路徑上限，截短時保留副檔名
+  function safeName(s, max = 60) {
+    let n = String(s || "").normalize("NFC").replace(/[\u0000-\u001f\u007f<>:"/\\|?*\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, "_").trim();
+    const ext = (n.match(/\.[A-Za-z0-9]{1,8}$/) || [""])[0];
+    n = [...n.slice(0, n.length - ext.length)].slice(0, max).join("") + ext;
+    n = n.replace(/^\.+/, "_").replace(/[. ]+$/, "");
+    if (/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(n)) n = "_" + n;
+    return n || "_";
+  }
+  const bkExt = (mime) => ({ "image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp", "video/mp4": ".mp4", "audio/mp4": ".m4a", "audio/x-m4a": ".m4a", "audio/aac": ".aac", "audio/mpeg": ".mp3" })[String(mime || "").split(";")[0].trim()];
+  const bkStamp = (t) => {
+    const d = new Date(t), p = (n) => String(n).padStart(2, "0");
+    return { day: `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`, time: `${p(d.getHours())}${p(d.getMinutes())}` };
+  };
+
+  const bkActivity = (c) => Math.max(c.latestEvent?.timestamp || 0, c.lastReceivedAt || 0, c.lastSentAt || 0);
+  // 只讀訊息列表、記下待下載的檔案；不會送出已讀
+  async function bkScanChat(bot, chat, name, act) {
+    const scanKey = `scan:${bot}:${chat}`;
+    const last = await kvGet(scanKey);
+    if (act && last && last.act === act) return;
+    const stop = Math.max(Date.now() - BK_LOOKBACK, last ? last.t - 60e3 : 0);
+    const dirKey = `dir:${bot}:${chat}`;
+    if (!(await kvGet(dirKey))) {
+      // 群組改名後仍用同一個資料夾
+      if (!name) name = (await api(`/api/v1/bots/${bot}/chats/${chat}`)).profile?.name;
+      await kvSet(dirKey, `${safeName(name || "群組", 40)}_${chat.slice(-6)}`);
+    }
+    let back = "", newest = last ? last.t : 0, people = null;
+    for (;;) {
+      const j = await api(`/api/v3/bots/${bot}/chats/${chat}/messages` + (back ? `?backward=${encodeURIComponent(back)}` : ""));
+      const list = j.list || [];
+      for (const m of list) {
+        newest = Math.max(newest, m.timestamp || 0);
+        const msg = m.message, c = msg && msg.contentProvider;
+        if (!c || c.type !== "line" || !c.contentHash || !BK_KINDS[msg.type]) continue;
+        if (c.expired || c.expiredAt <= Date.now()) continue;
+        const key = `${bot}:${msg.id}`;
+        if (await itemGet(key)) continue;
+        const ours = m.type === "messageSent";
+        if (!ours) people ||= await members(bot, chat).catch(() => []);
+        await itemPut({
+          key, bot, chat, id: String(msg.id), t: m.timestamp, type: msg.type, name: msg.fileName || "", size: msg.fileSize || 0,
+          sender: ours ? "官方帳號" : (people.find((u) => u.userId === m.source?.userId) || {}).name || "未知成員",
+          hash: c.contentHash, expiresAt: c.expiredAt || 0, status: "pending", tries: 0, next: 0,
+        });
+      }
+      if (!list.length || !j.backward || j.backward === back || Math.min(...list.map((m) => m.timestamp)) < stop) break;
+      back = j.backward;
+      await sleep(250);
+    }
+    // 整段都讀完才記進度，中途失敗下次會重讀
+    await kvSet(scanKey, { act: act || 0, t: newest });
+  }
+  async function bkScanAll(bot) {
+    const cutoff = Date.now() - BK_LOOKBACK;
+    let next = "";
+    for (;;) {
+      const j = await api(`/api/v2/bots/${bot}/chats?folderType=ALL&tagIds=&autoTagIds=&limit=25&prioritizePinnedChat=false` + (next ? `&next=${encodeURIComponent(next)}` : ""));
+      const list = j.list || [];
+      for (const c of list) {
+        if (!bkEnabled()) return;
+        if (!isGroup(c.chatId) || bkActivity(c) < cutoff) continue;
+        try { await bkScanChat(bot, c.chatId, c.profile?.name, bkActivity(c)); }
+        catch (e) { bkProg.failed++; log("backup scan failed", c.chatId, e); if (/^429/.test(e.message)) throw e; }
+        await sleep(100);
+      }
+      if (!j.next || j.next === next || !list.some((c) => bkActivity(c) >= cutoff)) return;
+      next = j.next;
+      await sleep(250);
+    }
+  }
+
+  // 資料夾本身有問題（被刪、權限被收回、硬碟滿）時整個停下來，其他錯誤只影響那一個檔案
+  class BkFolderError extends Error {}
+  async function bkSave(it) {
+    const res = await origFetch(`https://chat-content.line.biz/bot/${it.bot}/${it.hash}`, { credentials: "include", cache: "no-store" });
+    if (res.status === 404) return "gone";
+    if (!res.ok || !res.body) throw new Error("HTTP " + res.status);
+    const { day, time } = bkStamp(it.t), id6 = it.id.slice(-6);
+    const ext = bkExt(res.headers.get("content-type"));
+    const base = it.name || `${BK_KINDS[it.type]}_${id6}${ext || ""}`;
+    let file = `${time}_${safeName(it.sender, 20)}_${safeName(base)}`;
+    let dir, fh, dirs;
+    try {
+      dirs = [await kvGet(`dir:${it.bot}:${it.chat}`), day];
+      dir = bkRoot.handle;
+      for (const d of dirs) dir = await dir.getDirectoryHandle(d, { create: true });
+      const exists = (n) => dir.getFileHandle(n).then(() => true, (e) => { if (e.name === "NotFoundError") return false; throw e; });
+      const withId = (n) => n.replace(/(\.[A-Za-z0-9]{1,8})?$/, (x) => `_${it.id}${x}`);
+      try { if (await exists(file)) file = withId(file); fh = await dir.getFileHandle(file, { create: true }); }
+      catch (e) {
+        if (e.name !== "TypeError") throw e; // 瀏覽器不准建立的檔案類型（例如 .lnk），改副檔名存
+        file += ".file";
+        if (await exists(file)) file = withId(file);
+        fh = await dir.getFileHandle(file, { create: true });
+      }
+    } catch (e) { res.body.cancel().catch(() => {}); throw new BkFolderError(e.message); }
+    try {
+      await res.body.pipeTo(await fh.createWritable());
+      const size = (await fh.getFile()).size;
+      if (it.size && size !== it.size) throw new Error(`大小不符 ${size}/${it.size}`);
+      it.size = size;
+    } catch (e) {
+      await dir.removeEntry(file).catch(() => {});
+      if (["NotAllowedError", "NotFoundError", "QuotaExceededError", "NoModificationAllowedError"].includes(e.name)) throw new BkFolderError(e.message);
+      throw e;
+    }
+    it.root = bkRoot.id; it.dirs = dirs; it.file = file;
+    return "done";
+  }
+  async function bkDrain() {
+    const queue = (await bkByStatus("pending")).sort((a, b) => a.expiresAt - b.expiresAt); // 快過期的先下載
+    bkProg.left = queue.length;
+    if (queue.length) { bkProg.phase = "save"; bkRev++; }
+    for (const it of queue) {
+      bkProg.left = queue.length - queue.indexOf(it);
+      if (!bkEnabled() || bkState !== "ready") return;
+      if (it.next > Date.now() && !(it.expiresAt && it.expiresAt <= Date.now())) continue;
+      try {
+        it.status = it.expiresAt && it.expiresAt <= Date.now() ? "gone" : await bkSave(it);
+        it.savedAt = Date.now();
+        delete it.hash;
+        if (it.status === "done") bkProg.saved++;
+      } catch (e) {
+        if (e instanceof BkFolderError) {
+          bkState = (await bkRoot.handle.queryPermission(RW).catch(() => "")) === "prompt" ? "prompt" : "error";
+          bkError = e.message;
+          toast("群組檔案備份暫停：無法寫入資料夾（" + e.message + "）", 6000);
+          return;
+        }
+        log("backup download failed", it.id, e);
+        bkProg.failed++;
+        it.tries++;
+        it.next = Date.now() + Math.min(6 * 3600e3, 60e3 * 2 ** it.tries);
+      }
+      await itemPut(it);
+      bkMapFor = ""; bkRev++;
+      await sleep(200);
+    }
+  }
+  // 滿 1 年的備份：只刪腳本自己存的檔案，資料夾裡其他檔案不動
+  async function bkClean() {
+    if (Date.now() - ((await kvGet("lastClean")) || 0) < 86400e3) return;
+    const old = await bkTx("items", "readonly", (s) => s.index("savedAt").getAll(IDBKeyRange.upperBound(Date.now() - BK_KEEP_DAYS * 86400e3)));
+    for (const it of old) {
+      try {
+        if (it.file) {
+          const root = await kvGet(`root:${it.root}`);
+          if (!root || (await root.queryPermission(RW)) !== "granted") continue; // 換過資料夾、舊的沒授權：留著
+          const g = await root.getDirectoryHandle(it.dirs[0]), d = await g.getDirectoryHandle(it.dirs[1]);
+          await d.removeEntry(it.file);
+          await g.removeEntry(it.dirs[1]).catch(() => {}); // 日期資料夾空了才刪得掉
+        }
+      } catch (e) { if (e.name !== "NotFoundError") { log("backup clean failed", e); continue; } }
+      await itemDel(it.key);
+    }
+    await kvSet("lastClean", Date.now());
+  }
+
+  // 同時只跑一輪；多個分頁用 Web Locks 排隊，不會重複下載
+  let bkBusy = false, bkFullAt = 0, bkFullBot = "", bkTimer;
+  const bkDirty = new Map(); // 有新檔案的群組：chat -> bot
+  function bkKick() { bkFullAt = 0; bkTick(); }
+  async function bkTick() {
+    const bot = route()?.bot;
+    if (!bot || !bkEnabled() || bkState !== "ready" || bkBusy) return;
+    const full = bkFullBot !== bot || Date.now() - bkFullAt > BK_SCAN_EVERY;
+    if (!full && !bkDirty.size) return;
+    bkBusy = true;
+    bkProg.phase = "wait";
+    try {
+      await navigator.locks.request("lra-backup", async () => {
+        Object.assign(bkProg, { phase: "scan", saved: 0, failed: 0 });
+        const dirty = [...bkDirty];
+        bkDirty.clear();
+        for (const [chat, b] of dirty) await bkScanChat(b, chat).catch((e) => { bkProg.failed++; log("backup scan failed", chat, e); });
+        if (full) {
+          bkFullBot = bot; bkFullAt = Date.now();
+          await bkScanAll(bot).catch((e) => { bkProg.failed++; log("backup scan failed", e); });
+        }
+        await bkDrain();
+        if (full) await bkClean();
+      });
+    } catch (e) { bkProg.failed++; log("backup failed", e); }
+    bkBusy = false;
+    Object.assign(bkProg, { phase: "", left: 0, at: Date.now() });
+    bkRev++;
+  }
+  // 即時事件：群組有新的檔案類訊息就排進去，等 3 秒讓連續傳的檔案一起處理
+  function bkOnMessage(bot, chat, msg) {
+    if (!bkEnabled() || !isGroup(chat) || !msg || !BK_KINDS[msg.type]) return;
+    clearTimeout(bkTimer);
+    bkTimer = setTimeout(() => { bkDirty.set(chat, bot); bkTick(); }, 3000);
+  }
+
+  // 用 blob 網址開啟的內容會被當成 LINE 網頁的一部分，HTML、SVG 等可執行程式的類型一律改為下載，不直接開
+  const BK_INLINE = { jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif", webp: "image/webp", pdf: "application/pdf", txt: "text/plain;charset=utf-8", mp4: "video/mp4", mp3: "audio/mpeg", m4a: "audio/mp4" };
+  async function bkOpen(it) {
+    try {
+      let d = await kvGet(`root:${it.root}`);
+      if (!d || (await d.requestPermission(RW)) !== "granted") return toast("沒有備份資料夾的權限，無法開啟");
+      for (const n of it.dirs) d = await d.getDirectoryHandle(n);
+      const f = await (await d.getFileHandle(it.file)).getFile();
+      const type = BK_INLINE[(it.file.split(".").pop() || "").toLowerCase()];
+      const url = URL.createObjectURL(new Blob([f], { type: type || "application/octet-stream" }));
+      const a = el("a");
+      a.href = url;
+      if (type) { a.target = "_blank"; a.rel = "noopener"; } else a.download = it.name || it.file;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 10 * 60e3);
+    } catch (e) {
+      toast(e.name === "NotFoundError" ? `找不到備份檔，可能已被移動或刪除：${it.dirs.join("\\")}\\${it.file}` : "開啟失敗：" + e.message, 6000);
+    }
+  }
+  const bkLabel = (it) => it.status === "done" ? "已備份・開啟" : it.status === "gone" ? "過期前未備份到" : "等待備份";
+  // 訊息下方標示
+  function applyBackupMarks() {
+    const r = route(), k = r?.chat && isGroup(r.chat) && bkSupported ? r.bot + r.chat : "";
+    if (k !== bkMapFor) {
+      bkMapFor = k;
+      if (!k) bkMap = {};
+      else bkByChat(r.bot, r.chat).then((l) => { if (bkMapFor === k) bkMap = Object.fromEntries(l.map((x) => [x.id, x])); }, (e) => log("backup list failed", e));
+    }
+    for (const body of document.querySelectorAll("#chat-message-layout .chat-body[data-id]")) {
+      const it = bkMap[body.dataset.id], old = body.querySelector(".lra-bk");
+      if (!it) { old?.remove(); continue; }
+      const txt = bkLabel(it);
+      if (old && old.dataset.msg === it.id && old.textContent === txt) continue;
+      old?.remove();
+      const b = el("button", `display:block;border:0;background:none;padding:2px 4px;font-size:11px;color:${it.status === "done" ? "#06a648" : "#999"};cursor:${it.status === "done" ? "pointer" : "default"}`, txt);
+      b.className = "lra-bk";
+      b.dataset.msg = it.id;
+      if (it.status === "done") {
+        b.title = `${it.dirs.join("\\")}\\${it.file}`;
+        b.onclick = (e) => { e.preventDefault(); e.stopPropagation(); bkOpen(it); };
+      }
+      (body.querySelector(".chat-main") || body).appendChild(b);
+    }
+  }
+
+  function bkStatusText() {
+    const p = bkProg;
+    if (p.phase === "pick") return "等待選擇資料夾：請在瀏覽器跳出的視窗中選擇並允許編輯，視窗可能要等一下才出現…";
+    if (!bkEnabled() || bkState !== "ready") return "";
+    if (p.phase === "wait") return "等待其他 LINE OA 分頁完成備份…";
+    if (p.phase === "scan") return "檢查各群組有沒有新檔案…";
+    if (p.phase === "save") return `下載中，剩 ${p.left} 個檔案…`;
+    if (!p.at) return "準備檢查…";
+    return `上次檢查 ${fmt(p.at)}：${p.saved ? `新備份 ${p.saved} 個檔案` : "沒有新檔案"}${p.failed ? `，${p.failed} 項失敗，之後會自動重試` : ""}`;
+  }
+  // 主迴圈每秒呼叫：更新備份視窗的狀態列，檔案紀錄有變動才重畫清單
+  function paintBkStatus() {
+    const s = document.querySelector(".lra-modal .lra-bk-status");
+    if (!s) return;
+    const txt = bkStatusText();
+    if (s.textContent !== txt) s.textContent = txt;
+    const ov = s.closest(".lra-modal");
+    if (bkProg.phase !== "pick" && ov.lraRev !== bkRev) ov.lraPaint();
+  }
+
+  async function openBackupModal() {
+    document.querySelector(".lra-modal")?.remove();
+    const overlay = el("div", "position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:100000;display:flex;align-items:center;justify-content:center;padding:16px");
+    overlay.className = "lra-modal";
+    const card = el("div", "background:#fff;color:#222;border-radius:8px;padding:16px;width:min(560px,95vw);max-height:85vh;overflow:auto;box-shadow:0 8px 30px rgba(0,0,0,.25);font-size:13px;line-height:1.6");
+    overlay.appendChild(card);
+    const close = () => { document.removeEventListener("keydown", onKey); overlay.remove(); };
+    const onKey = (e) => { if (e.key === "Escape") close(); };
+    document.addEventListener("keydown", onKey);
+    overlay.onclick = (e) => { if (e.target === overlay) close(); };
+    document.body.appendChild(overlay);
+
+    const btn = (text, onclick, main) => { const b = el("button", btnCss + (main ? "#06c755;background:#06c755;color:#fff;padding:4px 12px" : "#aaa;background:#fff;color:#333;padding:4px 12px"), text); b.onclick = onclick; return b; };
+    const paint = overlay.lraPaint = async () => {
+      overlay.lraRev = bkRev;
+      const top = card.scrollTop;
+      const r = route(), rows = r?.chat && isGroup(r.chat) && bkSupported ? (await bkByChat(r.bot, r.chat).catch(() => [])).reverse() : [];
+      card.replaceChildren(el("div", "font-size:15px;font-weight:600;margin-bottom:6px", "群組檔案備份"));
+      const ul = el("ul", "margin:0 0 10px;padding-left:20px;font-size:12px;color:#666");
+      for (const t of [
+        "群組的檔案 1 週、圖片和影音 2 週後就會過期。開啟後，等於自動幫你按聊天室裡的「下載」，趁過期前存到你指定的本機資料夾。",
+        "只下載你的帳號本來就能下載的檔案；已經過期的救不回來。",
+        "只在這個網頁開著時運作，請至少每週開一次。",
+        `備份滿 ${BK_KEEP_DAYS} 天自動刪除。客戶檔案可能含個資，請選不會同步到雲端的資料夾。`,
+      ]) ul.appendChild(el("li", "", t));
+      card.appendChild(ul);
+      const acts = el("div", "display:flex;gap:6px;align-items:center;flex-wrap:wrap");
+      if (!bkSupported) acts.appendChild(el("span", "color:#e53935", "這個瀏覽器不支援存到指定資料夾，請改用電腦版 Chrome 或 Edge。"));
+      else {
+        const on = bkEnabled();
+        const state = !on ? "已關閉" : bkState === "ready" ? "運作中" : bkState === "prompt" ? "暫停：需要重新授權資料夾" : `暫停：${bkError || "尚未選擇資料夾"}`;
+        acts.append(el("span", `font-weight:600;color:${on && bkState === "ready" ? "#06a648" : "#e53935"}`, state));
+        if (bkRoot) acts.append(el("span", "color:#666", `資料夾：${bkRoot.handle.name}`));
+        if (!on) acts.append(btn(bkRoot ? "開啟備份" : "選擇資料夾並開啟", async () => {
+          if (bkRoot ? (await bkRoot.handle.requestPermission(RW).catch(() => "")) !== "granted" : !(await bkPickFolder())) return;
+          bkState = "ready"; LS.setItem(KEY_BACKUP, "1"); bkKick(); paint();
+        }, true));
+        else {
+          if (bkState === "prompt" || (bkState === "error" && bkRoot)) acts.append(btn("恢復", async () => { await bkResume(); paint(); }, true));
+          acts.append(btn("關閉備份", () => { LS.setItem(KEY_BACKUP, "0"); paint(); }));
+        }
+        if (bkRoot || on) acts.append(btn("更換資料夾", async () => { if (await bkPickFolder()) { bkKick(); paint(); } }));
+      }
+      card.appendChild(acts);
+      const status = el("div", "margin-top:6px;font-size:12px;color:#666", bkStatusText());
+      status.className = "lra-bk-status";
+      card.appendChild(status);
+      card.appendChild(el("div", "font-weight:600;margin:14px 0 4px", `這個群組的檔案${rows.length ? `（${rows.length}）` : ""}`));
+      if (!rows.length) card.appendChild(el("div", "color:#999", r?.chat && !isGroup(r.chat) ? "這是一對一聊天室，不會備份；只備份群組的檔案。" : "目前沒有紀錄。"));
+      for (const it of rows.slice(0, 200)) {
+        const line = el("div", "display:flex;gap:8px;align-items:center;padding:5px 0;border-top:1px solid #eee");
+        const info = el("div", "flex:1;min-width:0");
+        info.append(el("div", "overflow:hidden;text-overflow:ellipsis;white-space:nowrap", it.name || BK_KINDS[it.type]), el("div", "font-size:11px;color:#999", `${it.sender}　${bkStamp(it.t).day} ${fmt(it.t).split(" ").pop()}`));
+        line.append(info, it.status === "done" ? btn("開啟", () => bkOpen(it)) : el("span", "font-size:11px;color:#999", bkLabel(it)));
+        card.appendChild(line);
+      }
+      if (rows.length > 200) card.appendChild(el("div", "color:#999;font-size:12px", "只列最近 200 筆，其餘請直接看資料夾。"));
+      const foot = el("div", "text-align:right;margin-top:12px");
+      foot.appendChild(btn("關閉視窗", close));
+      card.appendChild(foot);
+      card.scrollTop = top;
+    };
+    await paint();
+  }
+
   // ---------- 更新內容 ----------
   // 版本號跟上次看過的不同就自動跳出；之前版本沒有記錄，所以舊使用者第一次只看這一版。
   const KEY_SEEN = "lra:seenVersion";
@@ -949,6 +1382,7 @@
 
   // ---------- 主迴圈 ----------
   let lastPath = "", updateChecked = false;
+  if (bkSupported) bkInit();
   setInterval(() => {
     if (!document.body) return;
     if (!updateChecked) { updateChecked = true; checkUpdated(); }
@@ -964,5 +1398,8 @@
     ensureToolbar();
     applyMarks();
     applyListFlags();
+    applyBackupMarks();
+    bkTick();
+    paintBkStatus();
   }, 1000);
 })();
